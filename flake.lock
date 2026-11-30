@@ -136,11 +136,11 @@
         "rust-rapidsnark": "rust-rapidsnark"
       },
       "locked": {
-        "lastModified": 1795803514,
-        "narHash": "sha256-1lP3hPm16aorU+LTuUXbxd0IVmxYqXqb2CYWExvit30=",
+        "lastModified": 1796045304,
+        "narHash": "sha256-zYFogOLCbjFRSFb+4iAQBJh3Y/4RjDBVFoiQiOHWTSE=",
         "owner": "logos-blockchain",
         "repo": "logos-execution-zone",
-        "rev": "526d86e9cd3e43d7a78979907c621b354de4cc9d",
+        "rev": "5003ec243a30636fe3db577108462ca6ec4e9056",
         "type": "github"
       },
       "original": {
