@@ -465,7 +465,7 @@ std::string LEZCoreModule::create_sealing_key() {
 }
 
 int64_t LEZCoreModule::create_group(const std::string& label) {
-    const FfiOperationError error = wallet_ffi_create_sealing_key(walletHandle, label.c_str());
+    const FfiOperationError error = wallet_ffi_create_new_group(walletHandle, label.c_str());
     if (error != FfiOperationError_Success) {
         fprintf(stderr, "create_group: wallet FFI error %d\n", error);
         return error;
@@ -479,7 +479,7 @@ std::string LEZCoreModule::create_private_shared_account(const std::string& grou
     FfiPrivateAccountKeys out_account_keys{};
 
     if (derivation_id.size() != 32) {
-        fprintf(stderr, "create_private_shared_account: derivation id length mismatch, size must be 32, it is %d\n", derivation_id.size());
+        fprintf(stderr, "create_private_shared_account: derivation id length mismatch, size must be 32, it is %ld\n", derivation_id.size());
         return "";
     }
 
@@ -496,7 +496,7 @@ std::string LEZCoreModule::create_private_shared_account(const std::string& grou
 
 std::string LEZCoreModule::invite(const std::string& sealing_public_key, const std::string& invitee_label) {
     char* out_sealed_message{};
-    const FfiOperationError error = wallet_ffi_join_shared_account(walletHandle, sealed_message.c_str(), joiner_label.c_str(), &out_sealed_message);
+    const FfiOperationError error = wallet_ffi_invite_shared_account(walletHandle, sealing_public_key.c_str(), invitee_label.c_str(), &out_sealed_message);
     if (error != FfiOperationError_Success) {
         fprintf(stderr, "join: wallet FFI error %d\n", error);
         return "";
