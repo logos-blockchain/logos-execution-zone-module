@@ -453,6 +453,70 @@ LogosList LEZCoreModule::list_accounts() {
     return result;
 }
 
+std::string LEZCoreModule::create_sealing_key() {
+    char* out_sealing_public_key{};
+    const FfiOperationError error = wallet_ffi_create_sealing_key(walletHandle, &out_sealing_public_key);
+    if (error != FfiOperationError_Success) {
+        fprintf(stderr, "create_sealing_key: wallet FFI error %d\n", error);
+        return {};
+    }
+    std::string sealing_key(out_sealing_public_key);
+    primitives_ffi_free_cstring(out_sealing_public_key);
+    return sealing_key;
+}
+
+int64_t LEZCoreModule::create_group(const std::string& label) {
+    const FfiOperationError error = wallet_ffi_create_new_group(walletHandle, label.c_str());
+    if (error != FfiOperationError_Success) {
+        fprintf(stderr, "create_group: wallet FFI error %d\n", error);
+        return error;
+    }
+    return FfiOperationError_Success;
+}
+
+std::string LEZCoreModule::create_private_shared_account(const std::string& group_label, const std::vector<uint8_t>& derivation_id) {
+    FfiBytes32 out_account_id{};
+    // TODO: Right now unused. Maybe return JSON.
+    FfiPrivateAccountKeys out_account_keys{};
+
+    if (derivation_id.size() != 32) {
+        fprintf(stderr, "create_private_shared_account: derivation id length mismatch, size must be 32, it is %zu\n", derivation_id.size());
+        return {};
+    }
+
+    FfiBytes32 derivation_id_ffi{};
+    std::copy(derivation_id.begin(), derivation_id.end(), derivation_id_ffi.data);
+
+    const FfiOperationError error = wallet_ffi_create_private_shared_account(walletHandle, group_label.c_str(), derivation_id_ffi, &out_account_id, &out_account_keys);
+    if (error != FfiOperationError_Success) {
+        fprintf(stderr, "create_private_shared_account: wallet FFI error %d\n", error);
+        return {};
+    }
+    primitives_ffi_free_private_account_keys(&out_account_keys); 
+    return bytes32ToHex(out_account_id);
+}
+
+std::string LEZCoreModule::invite_group(const std::string& sealing_public_key, const std::string& invitee_label) {
+    char* out_sealed_message{};
+    const FfiOperationError error = wallet_ffi_invite_shared_account(walletHandle, sealing_public_key.c_str(), invitee_label.c_str(), &out_sealed_message);
+    if (error != FfiOperationError_Success) {
+        fprintf(stderr, "invite: wallet FFI error %d\n", error);
+        return {};
+    }
+    std::string sealed_message(out_sealed_message);
+    primitives_ffi_free_cstring(out_sealed_message);
+    return sealed_message;
+}
+
+int64_t LEZCoreModule::join_group(const std::string& sealed_message, const std::string& joiner_label) {
+    const FfiOperationError error = wallet_ffi_join_shared_account(walletHandle, sealed_message.c_str(), joiner_label.c_str());
+    if (error != FfiOperationError_Success) {
+        fprintf(stderr, "join: wallet FFI error %d\n", error);
+        return error;
+    }
+    return FfiOperationError_Success;
+}
+
 // === Account Queries ===
 
 std::string LEZCoreModule::get_balance(const std::string& account_id_hex, const bool is_public) {
@@ -925,7 +989,7 @@ std::string LEZCoreModule::send_generic_public_transaction(
 
         FfiBytes32 id{};
         if (!hexToBytes32(account_ids[i], &id)) {
-            fprintf(stderr, "wallet_ffi_resolve_public_account: invalid account_id_hex");
+            fprintf(stderr, "wallet_ffi_resolve_public_account: invalid account_id_hex\n");
             free_identities();
             return transferResultToJson(
                 nullptr, std::string("wallet_ffi_resolve_public_account: invalid account_id_hex")
@@ -1380,7 +1444,7 @@ int64_t LEZCoreModule::reset_storage(const std::string& config_path, bool clean_
     // malformed/edited config can't inject separators ("../", absolute paths) and
     // make remove_all escape the storage dir.
     if (!isHex(channel_id, 64)) {
-        fprintf(stderr, "reset_storage: config channel_id is not a 64-char hex string; refusing to build a wipe path");
+        fprintf(stderr, "reset_storage: config channel_id is not a 64-char hex string; refusing to build a wipe path\n");
         return -1;
     }
 
@@ -1466,7 +1530,7 @@ int64_t LEZCoreModule::add_label(const std::string& label, const std::string& ac
 
     FfiBytes32 id{};
     if (!hexToBytes32(account_id_hex, &id)) {
-        fprintf(stderr, "wallet_ffi_add_label: invalid account_id_hex");
+        fprintf(stderr, "wallet_ffi_add_label: invalid account_id_hex\n");
         return FfiOperationError::FfiOperationError_InvalidAccountId;
     }
 
@@ -1504,7 +1568,7 @@ std::vector<std::string> LEZCoreModule::get_all_labels_for_account(const std::st
 
     FfiBytes32 id{};
     if (!hexToBytes32(account_id_hex, &id)) {
-        fprintf(stderr, "get_all_labels_for_account: invalid account_id_hex");
+        fprintf(stderr, "get_all_labels_for_account: invalid account_id_hex\n");
         return {};
     }
 
