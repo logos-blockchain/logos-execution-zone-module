@@ -102,6 +102,12 @@ sections:
         extra_run:
           run: "ls lez-lgx/*.lgx"
 
+      - title: "Download blockchain_module"
+        text: "`lez_core` depends on `blockchain_module`, so fetch its released `.lgx`:"
+        run: "curl -fsSL -o blockchain_module.lgx https://github.com/logos-co/logos-modules-release/releases/download/blockchain_module-v0.4.0/blockchain_module-0.4.0.lgx"
+        code_block: "curl -fsSL -o blockchain_module.lgx https://github.com/logos-co/logos-modules-release/releases/download/blockchain_module-v0.4.0/blockchain_module-0.4.0.lgx"
+        check_file: "blockchain_module.lgx"
+
       - title: "Start the daemon"
         text: |
           Start a `logosctl` daemon. Its session directory, `./session`, holds the
@@ -119,9 +125,12 @@ sections:
           A path ending in `.lgx` installs from disk, with no catalog involved. A
           local build is unsigned, which the session's default policy accepts with
           a warning. `-y` confirms, since there is no terminal to ask on.
-        run: "./logos/bin/logosctl --config-dir ./session install lez-lgx/*.lgx -y"
-        code_block: "logosctl install lez-lgx/*.lgx -y"
+        run: "./logos/bin/logosctl --config-dir ./session install blockchain_module.lgx -y && ./logos/bin/logosctl --config-dir ./session install lez-lgx/*.lgx -y"
+        code_block: |
+          logosctl install blockchain_module.lgx -y
+          logosctl install lez-lgx/*.lgx -y
         expect_contains:
+          - '"installed":["blockchain_module"]'
           - '"installed":["lez_core"]'
 
       - title: "Confirm the install"
