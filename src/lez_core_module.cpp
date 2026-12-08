@@ -1234,6 +1234,13 @@ int64_t LEZCoreModule::start_sequencer(const std::string& home, const std::strin
         return FfiOperationError_InvalidArgument;
     }
 
+    // So a `bedrock_node_url` of `logos-module://blockchain_module` calls the node as this module.
+    const FfiOperationError originError = sequencer_ffi_set_module_origin("lez_core");
+    if (originError != FfiOperationError_Success) {
+        fprintf(stderr, "start_sequencer: sequencer_ffi_set_module_origin failed: %d\n", originError);
+        return originError;
+    }
+
     lastStartError = 0;
     pendingStart = std::make_shared<SequencerStart>();
     std::thread([start = pendingStart, effective_home, json_args] {
@@ -1823,19 +1830,33 @@ std::string LEZCoreModule::getTransactionsByAccount(
         return {};
     }
 
-    PointerResult_FfiVec_FfiTransaction_____FfiOperationError res =
-        sequencer_ffi_query_transactions_by_account(sequencerHandle, id, offsetNum, limitNum);
-    if (res.error != FfiOperationError_Success) {
-        fprintf(stderr, "getTransactionsByAccount failed : sequencer FFI error %d\n", res.error);
-        return {};
-    }
-
+    // core_ffi pages by cursor, at most 100 transactions a page, oldest first: skip `offset` of them.
+    constexpr uint64_t kMaxPage = 100;
     nlohmann::json arr = nlohmann::json::array();
-    for (uintptr_t i = 0; i < res.value->len; ++i) {
-        nlohmann::json tx = ffiTransactionToJson(res.value->entries[i]);
-        attachReceipt(sequencerHandle, tx);
-        arr.push_back(tx);
+    uint64_t toSkip = offsetNum;
+    FfiAccountTransactionsCursor cursor{};
+    while (arr.size() < limitNum) {
+        FfiAccountTransactionsCursor next{};
+        PointerResult_FfiVec_FfiTransaction_____FfiOperationError res =
+            sequencer_ffi_query_transactions_by_account(sequencerHandle, id, cursor, kMaxPage, false, &next);
+        if (res.error != FfiOperationError_Success) {
+            fprintf(stderr, "getTransactionsByAccount failed : sequencer FFI error %d\n", res.error);
+            return {};
+        }
+        for (uintptr_t i = 0; i < res.value->len && arr.size() < limitNum; ++i) {
+            if (toSkip > 0) {
+                --toSkip;
+                continue;
+            }
+            nlohmann::json tx = ffiTransactionToJson(res.value->entries[i]);
+            attachReceipt(sequencerHandle, tx);
+            arr.push_back(tx);
+        }
+        primitives_ffi_free_ffi_transaction_vec(res.value);
+        if (!next.is_some) {
+            break;
+        }
+        cursor = next;
     }
-    primitives_ffi_free_ffi_transaction_vec(res.value);
     return jsonToCompactString(arr);
 }
