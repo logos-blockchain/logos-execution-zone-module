@@ -18,6 +18,23 @@ namespace MockWalletFfiCapture {
 
 extern FfiSigningKeyState lastRecipientInitialKey;
 
+struct AccountQueryCall {
+    FfiAccountTransactionsCursor cursor;
+    uint64_t limit;
+    bool newestFirst;
+};
+
+extern std::vector<AccountQueryCall> accountQueryCalls;
+extern uint64_t accountQueryTransactionCount;
+extern int accountQueryFailAt;
+extern bool accountQueryStall;
+extern bool accountQueryOversized;
+extern int accountQueryAllocations;
+extern int accountQueryFrees;
+
+void resetAccountQuery();
+
+
 extern uint8_t lastTransferShieldedIdentifier[32];
 extern uint8_t lastTransferPrivateIdentifier[32];
 

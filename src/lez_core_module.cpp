@@ -1,3 +1,4 @@
+#include <utility>
 #include "lez_core_module.h"
 #include "lez_core_ffi_marshalling.h"
 
@@ -1860,19 +1861,70 @@ std::string LEZCoreModule::getTransactionsByAccount(
         return {};
     }
 
-    PointerResult_FfiVec_FfiTransaction_____FfiOperationError res =
-        sequencer_ffi_query_transactions_by_account(sequencerHandle, id, offsetNum, limitNum);
-    if (res.error != FfiOperationError_Success) {
-        fprintf(stderr, "getTransactionsByAccount failed : sequencer FFI error %d\n", res.error);
-        return {};
+    // Preserve the public offset-based API over the FFI's cursor pagination.
+    // Offsets count matching transactions in oldest-first order.
+    if (limitNum == 0) {
+        return "[]";
     }
 
+    FfiAccountTransactionsCursor cursor{};
+    uint64_t remainingOffset = offsetNum;
+    uint64_t remainingLimit = limitNum;
     nlohmann::json arr = nlohmann::json::array();
-    for (uintptr_t i = 0; i < res.value->len; ++i) {
-        nlohmann::json tx = ffiTransactionToJson(res.value->entries[i]);
-        attachReceipt(sequencerHandle, tx);
-        arr.push_back(tx);
+
+    while (remainingLimit > 0) {
+        constexpr uint64_t maxPageSize = 100;
+        const uint64_t skip = std::min(remainingOffset, maxPageSize);
+        const uint64_t pageLimit =
+            skip + std::min(remainingLimit, maxPageSize - skip);
+
+        FfiAccountTransactionsCursor next{};
+        const auto res = sequencer_ffi_query_transactions_by_account(
+            sequencerHandle, id, cursor, pageLimit, false, &next);
+
+        std::unique_ptr<FfiVec_FfiTransaction,
+                        decltype(&primitives_ffi_free_ffi_transaction_vec)>
+            page(res.value, primitives_ffi_free_ffi_transaction_vec);
+
+        if (res.error != FfiOperationError_Success || !page) {
+            fprintf(stderr, "getTransactionsByAccount failed : sequencer FFI error %d\n", res.error);
+            return {};
+        }
+
+        if (page->len > pageLimit ||
+            (page->len != 0 && !page->entries)) {
+            fprintf(stderr, "getTransactionsByAccount failed : invalid transaction page\n");
+            return {};
+        }
+
+        for (uintptr_t i = 0; i < page->len; ++i) {
+            if (remainingOffset > 0) {
+                --remainingOffset;
+                continue;
+            }
+            if (remainingLimit == 0) {
+                break;
+            }
+
+            nlohmann::json tx = ffiTransactionToJson(page->entries[i]);
+            attachReceipt(sequencerHandle, tx);
+            arr.push_back(std::move(tx));
+            --remainingLimit;
+        }
+
+        if (remainingLimit == 0 || !next.is_some) {
+            break;
+        }
+
+        if (page->len == 0 ||
+            (cursor.is_some &&
+             (next.entry < cursor.entry ||
+              (next.entry == cursor.entry && next.tx <= cursor.tx)))) {
+            fprintf(stderr, "getTransactionsByAccount failed : pagination cursor did not advance\n");
+            return {};
+        }
+
+        cursor = next;
     }
-    primitives_ffi_free_ffi_transaction_vec(res.value);
     return jsonToCompactString(arr);
 }

@@ -1126,3 +1126,166 @@ LOGOS_TEST(get_sequencer_addr_returns_string) {
 
     LOGOS_ASSERT_EQ(module.get_sequencer_addr(), std::string("10.0.0.1:9000"));
 }
+
+
+// ============================================================================
+// Account transaction pagination
+// ============================================================================
+
+namespace {
+struct AccountQueryFixture {
+    AccountQueryFixture() {
+        MockWalletFfiCapture::resetAccountQuery();
+    }
+    ~AccountQueryFixture() {
+        MockWalletFfiCapture::resetAccountQuery();
+    }
+};
+}
+
+LOGOS_TEST(account_transactions_preserve_offset_and_order_across_pages) {
+    auto t = LogosTestContext("logos_execution_zone");
+    AccountQueryFixture fixture;
+    using namespace MockWalletFfiCapture;
+
+    t.mockCFunction("sequencer_ffi_start_sequencer").returns(1);
+    LEZCoreModule module;
+    LOGOS_ASSERT_EQ(module.start_sequencer("/seq_home", ""), int64_t(0));
+    LOGOS_ASSERT_TRUE(waitUntil([&] {
+        return !module.getLastFinalizedBlockId().empty();
+    }));
+
+    accountQueryTransactionCount = 300;
+
+    const auto result = parseObject(
+        module.getTransactionsByAccount(VALID_ID, "95", "110"));
+
+    LOGOS_ASSERT_TRUE(result.is_array());
+    LOGOS_ASSERT_EQ(result.size(), size_t(110));
+
+    LOGOS_ASSERT_EQ(result.front()["hash"].get<std::string>().substr(0, 4),
+                    std::string("5f00"));
+    LOGOS_ASSERT_EQ(result.back()["hash"].get<std::string>().substr(0, 4),
+                    std::string("cc00"));
+
+    LOGOS_ASSERT_TRUE(result.front()["receipt"].is_null());
+    LOGOS_ASSERT_TRUE(result.front()["block_id"].is_null());
+
+    LOGOS_ASSERT_EQ(accountQueryCalls.size(), size_t(3));
+    LOGOS_ASSERT_EQ(accountQueryCalls[0].limit, uint64_t(100));
+    LOGOS_ASSERT_EQ(accountQueryCalls[1].limit, uint64_t(100));
+    LOGOS_ASSERT_EQ(accountQueryCalls[2].limit, uint64_t(5));
+
+    LOGOS_ASSERT_FALSE(accountQueryCalls[0].cursor.is_some);
+    LOGOS_ASSERT_EQ(accountQueryCalls[1].cursor.tx, uint64_t(100));
+    LOGOS_ASSERT_EQ(accountQueryCalls[2].cursor.tx, uint64_t(200));
+
+    for (const auto& call : accountQueryCalls) {
+        LOGOS_ASSERT_FALSE(call.newestFirst);
+    }
+
+    LOGOS_ASSERT_EQ(accountQueryAllocations, 3);
+    LOGOS_ASSERT_EQ(accountQueryFrees, 3);
+}
+
+LOGOS_TEST(account_transactions_exhausted_history_and_zero_limit) {
+    auto t = LogosTestContext("logos_execution_zone");
+    AccountQueryFixture fixture;
+    using namespace MockWalletFfiCapture;
+
+    t.mockCFunction("sequencer_ffi_start_sequencer").returns(1);
+    LEZCoreModule module;
+    LOGOS_ASSERT_EQ(module.start_sequencer("/seq_home", ""), int64_t(0));
+    LOGOS_ASSERT_TRUE(waitUntil([&] {
+        return !module.getLastFinalizedBlockId().empty();
+    }));
+
+    accountQueryTransactionCount = 120;
+
+    const auto result = parseObject(
+        module.getTransactionsByAccount(VALID_ID, "115", "100"));
+
+    LOGOS_ASSERT_TRUE(result.is_array());
+    LOGOS_ASSERT_EQ(result.size(), size_t(5));
+
+    LOGOS_ASSERT_EQ(
+        module.getTransactionsByAccount(VALID_ID, "200", "10"),
+        std::string("[]"));
+
+    const auto callsBefore = accountQueryCalls.size();
+
+    LOGOS_ASSERT_EQ(
+        module.getTransactionsByAccount(VALID_ID, "0", "0"),
+        std::string("[]"));
+
+    LOGOS_ASSERT_EQ(accountQueryCalls.size(), callsBefore);
+    LOGOS_ASSERT_EQ(accountQueryAllocations, accountQueryFrees);
+}
+
+LOGOS_TEST(account_transactions_discard_partial_results_on_ffi_error) {
+    auto t = LogosTestContext("logos_execution_zone");
+    AccountQueryFixture fixture;
+    using namespace MockWalletFfiCapture;
+
+    t.mockCFunction("sequencer_ffi_start_sequencer").returns(1);
+    LEZCoreModule module;
+    LOGOS_ASSERT_EQ(module.start_sequencer("/seq_home", ""), int64_t(0));
+    LOGOS_ASSERT_TRUE(waitUntil([&] {
+        return !module.getLastFinalizedBlockId().empty();
+    }));
+
+    accountQueryTransactionCount = 300;
+    accountQueryFailAt = 2;
+
+    LOGOS_ASSERT_TRUE(
+        module.getTransactionsByAccount(VALID_ID, "0", "200").empty());
+
+    LOGOS_ASSERT_EQ(accountQueryCalls.size(), size_t(2));
+    LOGOS_ASSERT_EQ(accountQueryAllocations, 1);
+    LOGOS_ASSERT_EQ(accountQueryFrees, 1);
+}
+
+LOGOS_TEST(account_transactions_reject_nonadvancing_cursor) {
+    auto t = LogosTestContext("logos_execution_zone");
+    AccountQueryFixture fixture;
+    using namespace MockWalletFfiCapture;
+
+    t.mockCFunction("sequencer_ffi_start_sequencer").returns(1);
+    LEZCoreModule module;
+    LOGOS_ASSERT_EQ(module.start_sequencer("/seq_home", ""), int64_t(0));
+    LOGOS_ASSERT_TRUE(waitUntil([&] {
+        return !module.getLastFinalizedBlockId().empty();
+    }));
+
+    accountQueryTransactionCount = 500;
+    accountQueryStall = true;
+
+    LOGOS_ASSERT_TRUE(
+        module.getTransactionsByAccount(VALID_ID, "0", "300").empty());
+
+    LOGOS_ASSERT_EQ(accountQueryCalls.size(), size_t(2));
+    LOGOS_ASSERT_EQ(accountQueryAllocations, 2);
+    LOGOS_ASSERT_EQ(accountQueryFrees, 2);
+}
+
+LOGOS_TEST(account_transactions_reject_oversized_page) {
+    auto t = LogosTestContext("logos_execution_zone");
+    AccountQueryFixture fixture;
+    using namespace MockWalletFfiCapture;
+
+    t.mockCFunction("sequencer_ffi_start_sequencer").returns(1);
+    LEZCoreModule module;
+    LOGOS_ASSERT_EQ(module.start_sequencer("/seq_home", ""), int64_t(0));
+    LOGOS_ASSERT_TRUE(waitUntil([&] {
+        return !module.getLastFinalizedBlockId().empty();
+    }));
+
+    accountQueryTransactionCount = 300;
+    accountQueryOversized = true;
+
+    LOGOS_ASSERT_TRUE(
+        module.getTransactionsByAccount(VALID_ID, "0", "10").empty());
+
+    LOGOS_ASSERT_EQ(accountQueryAllocations, 1);
+    LOGOS_ASSERT_EQ(accountQueryFrees, 1);
+}

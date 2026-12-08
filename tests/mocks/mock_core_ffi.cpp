@@ -24,6 +24,25 @@ extern "C" {
 namespace MockWalletFfiCapture {
 
 FfiSigningKeyState lastRecipientInitialKey{};
+
+std::vector<AccountQueryCall> accountQueryCalls;
+uint64_t accountQueryTransactionCount = 0;
+int accountQueryFailAt = 0;
+bool accountQueryStall = false;
+bool accountQueryOversized = false;
+int accountQueryAllocations = 0;
+int accountQueryFrees = 0;
+
+void resetAccountQuery() {
+    accountQueryCalls.clear();
+    accountQueryTransactionCount = 0;
+    accountQueryFailAt = 0;
+    accountQueryStall = false;
+    accountQueryOversized = false;
+    accountQueryAllocations = 0;
+    accountQueryFrees = 0;
+}
+
 std::vector<FfiAccountMention> lastMentions;
 std::vector<std::vector<uint8_t>> lastViewingPublicKeys;
 std::vector<FfiDependency> lastPrograms;
@@ -831,19 +850,85 @@ ExecutorStatusResult sequencer_ffi_query_executor_status(const SequencerServiceF
 
 PointerResult_FfiVec_FfiTransaction_____FfiOperationError sequencer_ffi_query_transactions_by_account(const SequencerServiceFFI *sequencer,
                                                                                                              FfiAccountId account_id,
-                                                                                                             uint64_t offset,
-                                                                                                             uint64_t limit) {
+                                                                                                             FfiAccountTransactionsCursor cursor,
+                                                                                                             uint64_t limit,
+                                                                                                             bool newest_first,
+                                                                                                             FfiAccountTransactionsCursor *next_cursor) {
+    if (next_cursor) {
+        *next_cursor = {};
+    }
     LOGOS_CMOCK_RECORD("sequencer_ffi_query_transactions_by_account");
-    // It is pointless to create an instance of mocked FFI type in this exact case.
-    // All what is done with it is marshalling.
-    PointerResult_FfiVec_FfiTransaction_____FfiOperationError res;
-    res.value = nullptr;
+    using namespace MockWalletFfiCapture;
+
+    accountQueryCalls.push_back({cursor, limit, newest_first});
+
+    PointerResult_FfiVec_FfiTransaction_____FfiOperationError res{};
     res.error = FfiOperationError_InternalError;
+
+    if (accountQueryFailAt > 0 &&
+        accountQueryCalls.size() == static_cast<size_t>(accountQueryFailAt)) {
+        return res;
+    }
+
+    if (limit > 100 || newest_first) {
+        res.error = FfiOperationError_InvalidArgument;
+        return res;
+    }
+
+    const uint64_t start = cursor.is_some ? cursor.tx : 0;
+    const uint64_t available =
+        start < accountQueryTransactionCount
+            ? accountQueryTransactionCount - start : 0;
+
+    uint64_t count = available < limit ? available : limit;
+    if (accountQueryOversized) {
+        count = limit + 1;
+    }
+
+    auto* page = new FfiVec_FfiTransaction{};
+    page->len = count;
+    page->capacity = count;
+    page->entries = new FfiTransaction[count]{};
+
+    for (uint64_t i = 0; i < count; ++i) {
+        auto* body = new FfiPublicTransactionBody{};
+        const uint64_t sequence = start + i;
+        body->hash.data[0] = static_cast<uint8_t>(sequence);
+        body->hash.data[1] = static_cast<uint8_t>(sequence >> 8);
+        page->entries[i].kind = FfiTransactionKind_Public;
+        page->entries[i].body.public_body = body;
+    }
+
+    if (next_cursor && start + count < accountQueryTransactionCount) {
+        next_cursor->is_some = true;
+        next_cursor->entry = 1;
+        next_cursor->tx = start + count;
+
+        if (accountQueryStall && cursor.is_some) {
+            *next_cursor = cursor;
+        }
+    }
+
+    ++accountQueryAllocations;
+    res.value = page;
+    res.error = FfiOperationError_Success;
     return res;
 }
 
 void primitives_ffi_free_ffi_transaction_vec(FfiVec_FfiTransaction *val) {
     LOGOS_CMOCK_RECORD("primitives_ffi_free_ffi_transaction_vec");
+
+    if (!val) {
+        return;
+    }
+
+    for (uintptr_t i = 0; i < val->len; ++i) {
+        delete val->entries[i].body.public_body;
+    }
+
+    delete[] val->entries;
+    delete val;
+    ++MockWalletFfiCapture::accountQueryFrees;
 }
 
 } // extern "C"

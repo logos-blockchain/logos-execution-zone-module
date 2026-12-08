@@ -1824,8 +1824,10 @@ struct PointerResult_FfiVec_FfiBlock_____FfiOperationError sequencer_ffi_query_b
  *
  * - `sequencer`: A pointer to the [`SequencerServiceFFI`] instance to be queried.
  * - `account_id`: `FfiAccountId` - id of queried account
- * - `offset`: `u64` - first tx id of query
- * - `limit`: `u64` - number of tx ids to query after `offset`
+ * - `cursor`: continuation cursor; absent for the first page
+ * - `limit`: maximum number of transactions, at most 100
+ * - `newest_first`: transaction traversal direction
+ * - `next_cursor`: output continuation cursor
  *
  * # Returns
  *
@@ -1836,10 +1838,18 @@ struct PointerResult_FfiVec_FfiBlock_____FfiOperationError sequencer_ffi_query_b
  * The caller must ensure that:
  * - `sequencer` is a valid pointer to a [`SequencerServiceFFI`] instance.
  */
+typedef struct FfiAccountTransactionsCursor {
+  uint64_t entry;
+  uint64_t tx;
+  bool is_some;
+} FfiAccountTransactionsCursor;
+
 struct PointerResult_FfiVec_FfiTransaction_____FfiOperationError sequencer_ffi_query_transactions_by_account(const struct SequencerServiceFFI *sequencer,
                                                                                                              FfiAccountId account_id,
-                                                                                                             uint64_t offset,
-                                                                                                             uint64_t limit);
+                                                                                                             FfiAccountTransactionsCursor cursor,
+                                                                                                             uint64_t limit,
+                                                                                                             bool newest_first,
+                                                                                                             FfiAccountTransactionsCursor *next_cursor);
 
 /**
  * Query the block id by transaction hash from sequencer.
