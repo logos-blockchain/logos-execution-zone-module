@@ -16,6 +16,8 @@ extern "C" {
 
 namespace MockWalletFfiCapture {
 
+extern FfiSigningKeyState lastRecipientInitialKey;
+
 extern uint8_t lastTransferShieldedIdentifier[32];
 extern uint8_t lastTransferPrivateIdentifier[32];
 

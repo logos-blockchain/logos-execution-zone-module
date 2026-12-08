@@ -92,6 +92,8 @@ public:
     // A fresh public account is claimed by its first funded transfer (`to` owned by
     // this wallet); there is no separate registration under fees.
     std::string transfer_public(const std::string& from_hex, const std::string& to_hex, const std::string& amount_le16_hex, const std::string& fee_params_json, bool dry_run);
+    // Fund a foreign public account using its 32-byte Schnorr initial key commitment.
+    std::string transfer_public_with_initial_key(const std::string& from_hex, const std::string& to_initial_key_hex, const std::string& amount_le16_hex, const std::string& fee_params_json, bool dry_run);
     std::string transfer_shielded(const std::string& from_hex, const std::string& to_keys_json, const std::string& amount_le16_hex, const std::string& fee_params_json, bool dry_run);
     std::string transfer_deshielded(const std::string& from_hex, const std::string& to_hex, const std::string& amount_le16_hex, const std::string& fee_params_json, bool dry_run);
     std::string transfer_private(const std::string& from_hex, const std::string& to_keys_json, const std::string& amount_le16_hex, const std::string& fee_params_json, bool dry_run);

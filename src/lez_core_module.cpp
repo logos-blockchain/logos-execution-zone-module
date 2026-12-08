@@ -633,6 +633,43 @@ std::string LEZCoreModule::transfer_public(
     return resultJson;
 }
 
+std::string LEZCoreModule::transfer_public_with_initial_key(
+    const std::string& from_hex,
+    const std::string& to_initial_key_hex,
+    const std::string& amount_le16_hex,
+    const std::string& fee_params_json,
+    const bool dry_run
+) {
+    const SendOptions options(walletHandle, fee_params_json, dry_run);
+    if (!options.error().empty()) {
+        return transferResultToJson(nullptr, "transfer_public_with_initial_key: " + options.error());
+    }
+
+    FfiBytes32 fromId{};
+    FfiSigningKeyState toKey{};
+    toKey.key_type = FfiKeyType_Schnorr;
+    if (!hexToBytes32(from_hex, &fromId) || !hexToBytes32(to_initial_key_hex, &toKey.key_commitment)) {
+        fprintf(stderr, "transfer_public_with_initial_key: invalid sender account id or recipient initial key hex\n");
+        return transferResultToJson(nullptr, "transfer_public_with_initial_key: invalid sender account id or recipient initial key hex");
+    }
+
+    uint8_t amount[16];
+    if (!hexToU128(amount_le16_hex, &amount)) {
+        fprintf(stderr, "transfer_public_with_initial_key: amount_le16_hex must be 32 hex characters (16 bytes)\n");
+        return transferResultToJson(nullptr, "transfer_public_with_initial_key: amount_le16_hex must be 32 hex characters (16 bytes)");
+    }
+
+    FfiTransferResult result{};
+    const FfiOperationError error = wallet_ffi_transfer_public_with_initial_key(walletHandle, &fromId, &toKey, &amount, &result);
+    if (error != FfiOperationError_Success) {
+        fprintf(stderr, "transfer_public_with_initial_key: wallet FFI error %d\n", error);
+        return transferResultToJson(nullptr, "transfer_public_with_initial_key: wallet FFI error " + std::to_string(error));
+    }
+    std::string resultJson = transferResultToJson(&result, std::string());
+    wallet_ffi_free_transfer_result(&result);
+    return resultJson;
+}
+
 std::string LEZCoreModule::transfer_shielded(
     const std::string& from_hex,
     const std::string& to_keys_json,
