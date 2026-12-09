@@ -522,6 +522,80 @@ std::string LEZCoreModule::get_public_account_initial_key(const std::string& acc
     return bytes32ToHex(key.key_commitment);
 }
 
+namespace {
+
+bool receiveCodeNetwork(const std::string& network, uint8_t& value)
+{
+    if (network == "mainnet") {
+        value = 0;
+        return true;
+    }
+
+    if (network == "testnet") {
+        value = 1;
+        return true;
+    }
+
+    return false;
+}
+
+} // namespace
+
+std::string LEZCoreModule::encode_receive_code(
+    const std::string& network,
+    const std::string& initial_key_hex)
+{
+    uint8_t discriminator = 0;
+    FfiBytes32 commitment{};
+
+    if (!receiveCodeNetwork(network, discriminator) ||
+        !marshalling::isHex(initial_key_hex, 64) ||
+        !marshalling::hexToBytes32(initial_key_hex, &commitment))
+        return {};
+
+    char* raw = nullptr;
+
+    const auto error = wallet_ffi_encode_receive_code(
+        discriminator, &commitment, &raw);
+
+    const std::unique_ptr<char, decltype(&primitives_ffi_free_cstring)>
+        encoded(raw, &primitives_ffi_free_cstring);
+
+    if (error != FfiOperationError_Success || !encoded)
+        return {};
+
+    return std::string(encoded.get());
+}
+
+std::string LEZCoreModule::decode_receive_code(
+    const std::string& expected_network,
+    const std::string& code)
+{
+    uint8_t discriminator = 0;
+
+    if (!receiveCodeNetwork(expected_network, discriminator) ||
+        code.empty() || code.size() > 90)
+        return {};
+
+    FfiSigningKeyState key{};
+    FfiBytes32 account{};
+
+    const auto error = wallet_ffi_decode_receive_code(
+        discriminator,
+        reinterpret_cast<const uint8_t*>(code.data()),
+        code.size(), &key, &account);
+
+    if (error != FfiOperationError_Success ||
+        key.key_type != FfiKeyType_Schnorr)
+        return {};
+
+    return marshalling::jsonToCompactString({
+        {"network", expected_network},
+        {"initial_key_hex", marshalling::bytes32ToHex(key.key_commitment)},
+        {"account_id_hex", marshalling::bytes32ToHex(account)}
+    });
+}
+
 std::string LEZCoreModule::get_private_account_keys(const std::string& account_id_hex) {
     FfiBytes32 id{};
     if (!hexToBytes32(account_id_hex, &id)) {

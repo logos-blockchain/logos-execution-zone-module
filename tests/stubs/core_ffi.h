@@ -2331,6 +2331,18 @@ void wallet_ffi_free_transaction_result(struct FfiTransactionResult *result);
  * - `account_id` must be a valid pointer to a `FfiBytes32` struct
  * - `out_initial_key` must be a valid pointer to a `FfiSigningKeyState` struct
  */
+enum FfiOperationError wallet_ffi_encode_receive_code(
+    uint8_t network,
+    const struct FfiBytes32 *commitment,
+    char **out_code);
+
+enum FfiOperationError wallet_ffi_decode_receive_code(
+    uint8_t network,
+    const uint8_t *code,
+    uintptr_t len,
+    struct FfiSigningKeyState *out_initial_key,
+    struct FfiBytes32 *out_account_id);
+
 enum FfiOperationError wallet_ffi_get_public_account_initial_key(struct WalletHandle *handle,
                                                                  const struct FfiBytes32 *account_id,
                                                                  struct FfiSigningKeyState *out_initial_key);

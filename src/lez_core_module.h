@@ -72,6 +72,9 @@ public:
     std::string get_private_account_keys(const std::string& account_id_hex);
 
     // === Account Encoding ===
+    std::string encode_receive_code(const std::string& network, const std::string& initial_key_hex);
+    std::string decode_receive_code(const std::string& expected_network, const std::string& code);
+
     std::string account_id_to_base58(const std::string& account_id_hex);
     std::string account_id_from_base58(const std::string& base58_str);
 

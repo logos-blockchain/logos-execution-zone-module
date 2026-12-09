@@ -1014,3 +1014,78 @@ LOGOS_TEST(get_sequencer_addr_returns_string) {
 
     LOGOS_ASSERT_EQ(module.get_sequencer_addr(), std::string("10.0.0.1:9000"));
 }
+
+LOGOS_TEST(receive_code_encode_returns_canonical_code) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    std::string commitment;
+    for (int i = 0; i < 32; ++i) commitment += "07";
+
+    const auto result = module.encode_receive_code(
+        "testnet", commitment);
+
+    LOGOS_ASSERT_EQ(result, std::string(
+        "tlez1qqqqwpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpcvh65hm"));
+
+    LOGOS_ASSERT(t.cFunctionCalled("wallet_ffi_encode_receive_code"));
+    LOGOS_ASSERT(t.cFunctionCalled("primitives_ffi_free_cstring"));
+}
+
+LOGOS_TEST(receive_code_decode_returns_identity) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    const auto result = parseObject(module.decode_receive_code(
+        "testnet",
+        "tlez1qqqqwpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpcvh65hm"));
+
+    std::string commitment;
+    for (int i = 0; i < 32; ++i) commitment += "07";
+
+    LOGOS_ASSERT_EQ(result["network"].get<std::string>(),
+        std::string("testnet"));
+
+    LOGOS_ASSERT_EQ(result["initial_key_hex"].get<std::string>(),
+        commitment);
+
+    LOGOS_ASSERT_EQ(result["account_id_hex"].get<std::string>(),
+        std::string("05632aee65b44d0049d2bdef740a5528d4174a379147586752b5a3943a7bf809"));
+
+    LOGOS_ASSERT(t.cFunctionCalled("wallet_ffi_decode_receive_code"));
+}
+
+LOGOS_TEST(receive_code_rejects_invalid_inputs_before_ffi) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    LOGOS_ASSERT_TRUE(module.encode_receive_code(
+        "local", std::string(64, '7')).empty());
+
+    LOGOS_ASSERT_TRUE(module.encode_receive_code(
+        "testnet", "invalid").empty());
+
+    LOGOS_ASSERT_TRUE(module.decode_receive_code(
+        "unknown", "example").empty());
+
+    LOGOS_ASSERT_TRUE(module.decode_receive_code(
+        "testnet", "").empty());
+
+    LOGOS_ASSERT_TRUE(module.decode_receive_code(
+        "testnet", std::string(91, 'a')).empty());
+
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_encode_receive_code"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_decode_receive_code"));
+}
+
+LOGOS_TEST(receive_code_rejects_wrong_network) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    LOGOS_ASSERT_TRUE(module.decode_receive_code(
+        "mainnet",
+        "tlez1qqqqwpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpcvh65hm"
+    ).empty());
+
+    LOGOS_ASSERT(t.cFunctionCalled("wallet_ffi_decode_receive_code"));
+}
