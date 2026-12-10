@@ -549,8 +549,12 @@ std::string LEZCoreModule::encode_receive_code(
     FfiBytes32 commitment{};
 
     if (!receiveCodeNetwork(network, discriminator) ||
-        !marshalling::isHex(initial_key_hex, 64) ||
-        !marshalling::hexToBytes32(initial_key_hex, &commitment))
+        initial_key_hex.size() != 66 ||
+        initial_key_hex.substr(0, 2) != "00" ||
+        initial_key_hex.find_first_not_of("0123456789abcdef")
+            != std::string::npos ||
+        !marshalling::hexToBytes32(
+            initial_key_hex.substr(2), &commitment))
         return {};
 
     char* raw = nullptr;
@@ -591,7 +595,7 @@ std::string LEZCoreModule::decode_receive_code(
 
     return marshalling::jsonToCompactString({
         {"network", expected_network},
-        {"initial_key_hex", marshalling::bytes32ToHex(key.key_commitment)},
+        {"initial_key_hex", std::string("00") + marshalling::bytes32ToHex(key.key_commitment)},
         {"account_id_hex", marshalling::bytes32ToHex(account)}
     });
 }

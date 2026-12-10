@@ -1023,7 +1023,7 @@ LOGOS_TEST(receive_code_encode_returns_canonical_code) {
     for (int i = 0; i < 32; ++i) commitment += "07";
 
     const auto result = module.encode_receive_code(
-        "testnet", commitment);
+        "testnet", "00" + commitment);
 
     LOGOS_ASSERT_EQ(result, std::string(
         "tlez1qqqqwpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpcvh65hm"));
@@ -1047,7 +1047,7 @@ LOGOS_TEST(receive_code_decode_returns_identity) {
         std::string("testnet"));
 
     LOGOS_ASSERT_EQ(result["initial_key_hex"].get<std::string>(),
-        commitment);
+        "00" + commitment);
 
     LOGOS_ASSERT_EQ(result["account_id_hex"].get<std::string>(),
         std::string("05632aee65b44d0049d2bdef740a5528d4174a379147586752b5a3943a7bf809"));
@@ -1064,6 +1064,15 @@ LOGOS_TEST(receive_code_rejects_invalid_inputs_before_ffi) {
 
     LOGOS_ASSERT_TRUE(module.encode_receive_code(
         "testnet", "invalid").empty());
+
+    LOGOS_ASSERT_TRUE(module.encode_receive_code(
+        "testnet", std::string(64, '7')).empty());
+
+    LOGOS_ASSERT_TRUE(module.encode_receive_code(
+        "testnet", "01" + std::string(64, '7')).empty());
+
+    LOGOS_ASSERT_TRUE(module.encode_receive_code(
+        "testnet", "00" + std::string(64, 'A')).empty());
 
     LOGOS_ASSERT_TRUE(module.decode_receive_code(
         "unknown", "example").empty());
