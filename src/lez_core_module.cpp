@@ -37,6 +37,9 @@ namespace {
         for (size_t i = 0; i < identities.size(); ++i) {
             FfiAccountMention mention{};
             mention.identity = identities[i];
+            // Left false, the wallet strips the account's authorization and signature. Authorize, as
+            // `select_program_actor_state` does; the wallet itself demotes a PublicNoSign identity.
+            mention.authorizes = true;
 
             const bool hasOverride =
                 !actor_state_program_account_ids_hex.empty() && !actor_state_program_account_ids_hex[i].empty();

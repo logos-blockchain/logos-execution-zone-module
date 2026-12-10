@@ -408,6 +408,17 @@ LOGOS_TEST(send_generic_public_transaction_shard_override) {
     LOGOS_ASSERT_TRUE(bytesEqual(MockWalletFfiCapture::lastMentions[1].program_account_id, 0xCC));
 }
 
+LOGOS_TEST(send_generic_public_transaction_mentions_authorize) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    // Unset, the wallet strips every signer; signing_requirements only picks Public vs PublicNoSign.
+    module.send_generic_public_transaction({VALID_ID, VALID_ID_2}, 0, {true, false}, {}, VALID_ID_C, {VALID_ID_D, VALID_ID_C}, "", false);
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::lastMentions.size(), static_cast<size_t>(2));
+    for (const FfiAccountMention& mention : MockWalletFfiCapture::lastMentions)
+        LOGOS_ASSERT_TRUE(mention.authorizes);
+}
+
 LOGOS_TEST(send_generic_public_transaction_shard_size_mismatch_error_json) {
     auto t = LogosTestContext("logos_execution_zone");
     LEZCoreModule module;
@@ -584,9 +595,11 @@ LOGOS_TEST(send_generic_private_transaction_with_accounts_mentions_each_kind) {
     const std::vector<uint8_t>& viewing_key = MockWalletFfiCapture::lastViewingPublicKeys[3];
     LOGOS_ASSERT_EQ(viewing_key.size(), static_cast<size_t>(1184));
     LOGOS_ASSERT_TRUE(std::all_of(viewing_key.begin(), viewing_key.end(), [](uint8_t b) { return b == 0xEE; }));
-    // Every mention is of the called program's shard unless overridden.
-    for (const FfiAccountMention& mention : mentions)
+    // Every mention is of the called program's shard unless overridden, and authorizes.
+    for (const FfiAccountMention& mention : mentions) {
         LOGOS_ASSERT_TRUE(bytesEqual(mention.program_account_id, 0xCC));
+        LOGOS_ASSERT_TRUE(mention.authorizes);
+    }
 }
 
 LOGOS_TEST(send_generic_private_transaction_with_accounts_never_frees_a_foreign_account_through_the_ffi) {
