@@ -131,6 +131,11 @@ bool sequencer_ffi_is_healthy(const SequencerServiceFFI *sequencer) {
     return LOGOS_CMOCK_RETURN(int, "sequencer_ffi_is_healthy") != 0;
 }
 
+FfiOperationError sequencer_ffi_set_module_origin(const char *module_name) {
+    LOGOS_CMOCK_RECORD("sequencer_ffi_set_module_origin");
+    return static_cast<FfiOperationError>(LOGOS_CMOCK_RETURN(int, "sequencer_ffi_set_module_origin"));
+}
+
 InitializedSequencerServiceFFIResult sequencer_ffi_start_sequencer(const Runtime *runtime,
                                                                    const char *home,
                                                                    const char *overrides_json) {
@@ -821,9 +826,14 @@ ExecutorStatusResult sequencer_ffi_query_executor_status(const SequencerServiceF
 
 PointerResult_FfiVec_FfiTransaction_____FfiOperationError sequencer_ffi_query_transactions_by_account(const SequencerServiceFFI *sequencer,
                                                                                                              FfiAccountId account_id,
-                                                                                                             uint64_t offset,
-                                                                                                             uint64_t limit) {
+                                                                                                             FfiAccountTransactionsCursor cursor,
+                                                                                                             uint64_t limit,
+                                                                                                             bool newest_first,
+                                                                                                             FfiAccountTransactionsCursor *next_cursor) {
     LOGOS_CMOCK_RECORD("sequencer_ffi_query_transactions_by_account");
+    if (next_cursor) {
+        next_cursor->is_some = false;
+    }
     // It is pointless to create an instance of mocked FFI type in this exact case.
     // All what is done with it is marshalling.
     PointerResult_FfiVec_FfiTransaction_____FfiOperationError res;
