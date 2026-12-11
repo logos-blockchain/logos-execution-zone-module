@@ -20,19 +20,30 @@
   };
 
   outputs = inputs@{ logos-module-builder, ... }:
-    logos-module-builder.lib.mkLogosModule {
-      src = ./.;
-      configFile = ./metadata.json;
-      flakeInputs = inputs;
-      externalLibInputs = {
-        core_ffi = {
-          input = inputs.logos-execution-zone;
-          packages.default = "core";
+    let
+      module = logos-module-builder.lib.mkLogosModule {
+        src = ./.;
+        configFile = ./metadata.json;
+        flakeInputs = inputs;
+        externalLibInputs = {
+          core_ffi = {
+            input = inputs.logos-execution-zone;
+            packages.default = "core";
+          };
+        };
+        tests = {
+          dir = ./tests;
+          mockCLibs = [ "core_ffi" ];
         };
       };
-      tests = {
-        dir = ./tests;
-        mockCLibs = [ "core_ffi" ];
+    in module // {
+      # No Windows build: logos-execution-zone's core library has none.
+      # Windows keeps only the contract, so a dependent's Windows build still
+      # resolves lez_core (as logos-libp2p-module #112 does).
+      packages = module.packages // {
+        x86_64-windows = { inherit (module.packages.x86_64-windows) lidl; };
       };
+      checks = removeAttrs module.checks [ "x86_64-windows" ];
+      devShells = removeAttrs module.devShells [ "x86_64-windows" ];
     };
 }
