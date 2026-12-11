@@ -360,6 +360,75 @@ void wallet_ffi_free_account_data(FfiAccount* account) {
     }
 }
 
+static const char receiveCodeFixture[] =
+    "tlez1qqqqwpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpcvh65hm";
+
+FfiOperationError wallet_ffi_encode_receive_code(
+    uint8_t network, const FfiBytes32* commitment, char** out_code)
+{
+    LOGOS_CMOCK_RECORD("wallet_ffi_encode_receive_code");
+
+    if (!out_code)
+        return FfiOperationError_NullPointer;
+
+    *out_code = nullptr;
+
+    const int err = LOGOS_CMOCK_RETURN(
+        int, "wallet_ffi_encode_receive_code");
+
+    if (err)
+        return static_cast<FfiOperationError>(err);
+
+    if (!commitment || network != 1)
+        return FfiOperationError_InvalidArgument;
+
+    for (auto byte : commitment->data)
+        if (byte != 7)
+            return FfiOperationError_InvalidArgument;
+
+    *out_code = static_cast<char*>(malloc(sizeof(receiveCodeFixture)));
+
+    if (!*out_code)
+        return FfiOperationError_InternalError;
+
+    memcpy(*out_code, receiveCodeFixture, sizeof(receiveCodeFixture));
+
+    return FfiOperationError_Success;
+}
+
+FfiOperationError wallet_ffi_decode_receive_code(
+    uint8_t network, const uint8_t* code, uintptr_t len,
+    FfiSigningKeyState* key, FfiBytes32* account)
+{
+    LOGOS_CMOCK_RECORD("wallet_ffi_decode_receive_code");
+
+    const int err = LOGOS_CMOCK_RETURN(
+        int, "wallet_ffi_decode_receive_code");
+
+    if (err)
+        return static_cast<FfiOperationError>(err);
+
+    if (!code || !key || !account)
+        return FfiOperationError_NullPointer;
+
+    if (network != 1 || len != sizeof(receiveCodeFixture) - 1 ||
+        memcmp(code, receiveCodeFixture, len) != 0)
+        return FfiOperationError_InvalidArgument;
+
+    const uint8_t expected[32] = {
+        0x05,0x63,0x2a,0xee,0x65,0xb4,0x4d,0x00,
+        0x49,0xd2,0xbd,0xef,0x74,0x0a,0x55,0x28,
+        0xd4,0x17,0x4a,0x37,0x91,0x47,0x58,0x67,
+        0x52,0xb5,0xa3,0x94,0x3a,0x7b,0xf8,0x09
+    };
+
+    key->key_type = FfiKeyType_Schnorr;
+    memset(key->key_commitment.data, 7, 32);
+    memcpy(account->data, expected, 32);
+
+    return FfiOperationError_Success;
+}
+
 FfiOperationError wallet_ffi_get_public_account_initial_key(WalletHandle*, const FfiBytes32*, FfiSigningKeyState* out_initial_key) {
     LOGOS_CMOCK_RECORD("wallet_ffi_get_public_account_initial_key");
     const int err = LOGOS_CMOCK_RETURN(int, "wallet_ffi_get_public_account_initial_key");
