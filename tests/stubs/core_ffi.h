@@ -3147,6 +3147,12 @@ enum FfiOperationError wallet_ffi_transfer_public_with_initial_key(struct Wallet
                                                                    const uint8_t (*amount)[16],
                                                                    struct FfiTransferResult *out_result);
 
+enum FfiOperationError wallet_ffi_transfer_public_with_initial_key_checked(struct WalletHandle *handle,
+                                                                           const struct FfiBytes32 *from,
+                                                                           const struct FfiAccountIdentity *to,
+                                                                           const uint8_t (*amount)[16],
+                                                                           struct FfiTransferResult *out_result);
+
 /**
  * Send a shielded token transfer.
  *

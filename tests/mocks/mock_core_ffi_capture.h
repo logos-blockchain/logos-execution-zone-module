@@ -17,6 +17,7 @@ extern "C" {
 namespace MockWalletFfiCapture {
 
 extern FfiSigningKeyState lastRecipientInitialKey;
+extern FfiAccountIdentity lastRecipientIdentity;
 
 struct AccountQueryCall {
     FfiAccountTransactionsCursor cursor;

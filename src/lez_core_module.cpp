@@ -636,6 +636,7 @@ std::string LEZCoreModule::transfer_public(
 
 std::string LEZCoreModule::transfer_public_with_initial_key(
     const std::string& from_hex,
+    const std::string& expected_to_hex,
     const std::string& to_initial_key_hex,
     const std::string& amount_le16_hex,
     const std::string& fee_params_json,
@@ -647,9 +648,15 @@ std::string LEZCoreModule::transfer_public_with_initial_key(
     }
 
     FfiBytes32 fromId{};
-    FfiSigningKeyState toKey{};
-    toKey.key_type = FfiKeyType_Schnorr;
-    if (!hexToBytes32(from_hex, &fromId) || !hexToBytes32(to_initial_key_hex, &toKey.key_commitment)) {
+    FfiAccountIdentity recipient{};
+    recipient.kind = FfiAccountIdentityKind_PublicForeign;
+    recipient.initial_key.key_type = FfiKeyType_Schnorr;
+
+    if (!hexToBytes32(expected_to_hex, &recipient.account_id)) {
+        return transferResultToJson(nullptr,
+            "transfer_public_with_initial_key: invalid expected recipient account id");
+    }
+    if (!hexToBytes32(from_hex, &fromId) || !hexToBytes32(to_initial_key_hex, &recipient.initial_key.key_commitment)) {
         fprintf(stderr, "transfer_public_with_initial_key: invalid sender account id or recipient initial key hex\n");
         return transferResultToJson(nullptr, "transfer_public_with_initial_key: invalid sender account id or recipient initial key hex");
     }
@@ -661,7 +668,7 @@ std::string LEZCoreModule::transfer_public_with_initial_key(
     }
 
     FfiTransferResult result{};
-    const FfiOperationError error = wallet_ffi_transfer_public_with_initial_key(walletHandle, &fromId, &toKey, &amount, &result);
+    const FfiOperationError error = wallet_ffi_transfer_public_with_initial_key_checked(walletHandle, &fromId, &recipient, &amount, &result);
     if (error != FfiOperationError_Success) {
         fprintf(stderr, "transfer_public_with_initial_key: wallet FFI error %d\n", error);
         return transferResultToJson(nullptr, "transfer_public_with_initial_key: wallet FFI error " + std::to_string(error));

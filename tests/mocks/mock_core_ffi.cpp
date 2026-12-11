@@ -24,6 +24,7 @@ extern "C" {
 namespace MockWalletFfiCapture {
 
 FfiSigningKeyState lastRecipientInitialKey{};
+FfiAccountIdentity lastRecipientIdentity{};
 
 std::vector<AccountQueryCall> accountQueryCalls;
 uint64_t accountQueryTransactionCount = 0;
@@ -513,6 +514,17 @@ FfiOperationError wallet_ffi_transfer_public_with_initial_key(
     LOGOS_CMOCK_RECORD("wallet_ffi_transfer_public_with_initial_key");
     MockWalletFfiCapture::lastRecipientInitialKey = *initial_key;
     return fillTransferResult("wallet_ffi_transfer_public_with_initial_key", out_result);
+}
+
+
+FfiOperationError wallet_ffi_transfer_public_with_initial_key_checked(
+    WalletHandle*, const FfiBytes32*, const FfiAccountIdentity* recipient,
+    const uint8_t (*)[16], FfiTransferResult* out_result) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_transfer_public_with_initial_key_checked");
+    MockWalletFfiCapture::lastRecipientIdentity = *recipient;
+    MockWalletFfiCapture::lastRecipientInitialKey = recipient->initial_key;
+    return fillTransferResult(
+        "wallet_ffi_transfer_public_with_initial_key_checked", out_result);
 }
 
 FfiOperationError wallet_ffi_transfer_shielded(
