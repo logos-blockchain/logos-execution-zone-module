@@ -302,6 +302,63 @@ static const std::string FIRST_CREDIT_KEY =
 static const std::string FIRST_CREDIT_RECIPIENT =
     "05632aee65b44d0049d2bdef740a5528d4174a379147586752b5a3943a7bf809";
 
+LOGOS_TEST(initial_key_transfer_accepts_canonical_schnorr_encoding) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    for (bool dry_run : {false, true}) {
+        const auto obj = parseObject(module.transfer_public_with_initial_key(
+            VALID_ID, FIRST_CREDIT_RECIPIENT, "00" + FIRST_CREDIT_KEY,
+            VALID_U128, "", dry_run));
+
+        LOGOS_ASSERT_TRUE(obj["success"].get<bool>());
+
+        const auto& identity = MockWalletFfiCapture::lastRecipientIdentity;
+        LOGOS_ASSERT_EQ(identity.kind, FfiAccountIdentityKind_PublicForeign);
+        LOGOS_ASSERT_EQ(identity.initial_key.key_type, FfiKeyType_Schnorr);
+
+        for (int i = 0; i < 32; ++i) {
+            LOGOS_ASSERT_EQ(
+                static_cast<int>(identity.initial_key.key_commitment.data[i]), 7);
+            LOGOS_ASSERT_EQ(
+                static_cast<unsigned long>(identity.account_id.data[i]),
+                std::stoul(FIRST_CREDIT_RECIPIENT.substr(i * 2, 2), nullptr, 16));
+        }
+    }
+
+    LOGOS_ASSERT_TRUE(t.cFunctionCalled("wallet_ffi_transfer_public_with_initial_key_checked"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_transfer_public_with_initial_key"));
+}
+
+LOGOS_TEST(initial_key_transfer_rejects_invalid_canonical_encoding) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    for (const std::string& key : {
+        "01" + FIRST_CREDIT_KEY,
+        "ff" + FIRST_CREDIT_KEY,
+        "0x" + FIRST_CREDIT_KEY,
+        "00" + FIRST_CREDIT_KEY.substr(1),
+        "00" + FIRST_CREDIT_KEY + "0",
+        "00" + FIRST_CREDIT_KEY.substr(0, 63) + "g",
+        "00" + FIRST_CREDIT_KEY + " ",
+        FIRST_CREDIT_KEY.substr(1)
+    }) {
+        for (bool dry_run : {false, true}) {
+            const auto obj = parseObject(module.transfer_public_with_initial_key(
+                VALID_ID, FIRST_CREDIT_RECIPIENT, key,
+                VALID_U128, "", dry_run));
+
+            LOGOS_ASSERT_FALSE(obj["success"].get<bool>());
+            LOGOS_ASSERT_CONTAINS(
+                obj["error"].get<std::string>(), std::string("initial key"));
+        }
+    }
+
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_transfer_public_with_initial_key_checked"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_transfer_public_with_initial_key"));
+}
+
 LOGOS_TEST(initial_key_transfer_public_success_json) {
     auto t = LogosTestContext("logos_execution_zone");
     LEZCoreModule module;

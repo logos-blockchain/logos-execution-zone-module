@@ -656,9 +656,25 @@ std::string LEZCoreModule::transfer_public_with_initial_key(
         return transferResultToJson(nullptr,
             "transfer_public_with_initial_key: invalid expected recipient account id");
     }
-    if (!hexToBytes32(from_hex, &fromId) || !hexToBytes32(to_initial_key_hex, &recipient.initial_key.key_commitment)) {
-        fprintf(stderr, "transfer_public_with_initial_key: invalid sender account id or recipient initial key hex\n");
-        return transferResultToJson(nullptr, "transfer_public_with_initial_key: invalid sender account id or recipient initial key hex");
+    if (!hexToBytes32(from_hex, &fromId)) {
+        return transferResultToJson(nullptr,
+            "transfer_public_with_initial_key: invalid sender account id");
+    }
+
+    // SigningKeyState's canonical text encoding is its 33-byte
+    // Borsh representation: Schnorr discriminant (00) + commitment.
+    // Also accept the legacy bare 32-byte commitment.
+    const bool canonical =
+        to_initial_key_hex.size() == 66 &&
+        to_initial_key_hex.compare(0, 2, "00") == 0;
+
+    if ((!canonical && to_initial_key_hex.size() != 64) ||
+        to_initial_key_hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos ||
+        !hexToBytes32(canonical ? to_initial_key_hex.substr(2) : to_initial_key_hex,
+                      &recipient.initial_key.key_commitment)) {
+        return transferResultToJson(nullptr,
+            "transfer_public_with_initial_key: invalid recipient initial key hex; "
+            "expected 00-prefixed 66-character Schnorr encoding or 64-character commitment");
     }
 
     uint8_t amount[16];

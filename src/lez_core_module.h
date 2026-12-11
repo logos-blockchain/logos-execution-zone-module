@@ -93,6 +93,7 @@ public:
     // this wallet); there is no separate registration under fees.
     std::string transfer_public(const std::string& from_hex, const std::string& to_hex, const std::string& amount_le16_hex, const std::string& fee_params_json, bool dry_run);
     // Fund a foreign public account only when its initial key matches the expected account ID.
+    // Accept canonical SigningKeyState hex (00 + 32-byte commitment), or a bare commitment.
     std::string transfer_public_with_initial_key(const std::string& from_hex, const std::string& expected_to_hex, const std::string& to_initial_key_hex, const std::string& amount_le16_hex, const std::string& fee_params_json, bool dry_run);
     std::string transfer_shielded(const std::string& from_hex, const std::string& to_keys_json, const std::string& amount_le16_hex, const std::string& fee_params_json, bool dry_run);
     std::string transfer_deshielded(const std::string& from_hex, const std::string& to_hex, const std::string& amount_le16_hex, const std::string& fee_params_json, bool dry_run);
