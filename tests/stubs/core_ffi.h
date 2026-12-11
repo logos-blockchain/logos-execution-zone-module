@@ -1824,8 +1824,10 @@ struct PointerResult_FfiVec_FfiBlock_____FfiOperationError sequencer_ffi_query_b
  *
  * - `sequencer`: A pointer to the [`SequencerServiceFFI`] instance to be queried.
  * - `account_id`: `FfiAccountId` - id of queried account
- * - `offset`: `u64` - first tx id of query
- * - `limit`: `u64` - number of tx ids to query after `offset`
+ * - `cursor`: continuation cursor; absent for the first page
+ * - `limit`: maximum number of transactions, at most 100
+ * - `newest_first`: transaction traversal direction
+ * - `next_cursor`: output continuation cursor
  *
  * # Returns
  *
@@ -1836,10 +1838,18 @@ struct PointerResult_FfiVec_FfiBlock_____FfiOperationError sequencer_ffi_query_b
  * The caller must ensure that:
  * - `sequencer` is a valid pointer to a [`SequencerServiceFFI`] instance.
  */
+typedef struct FfiAccountTransactionsCursor {
+  uint64_t entry;
+  uint64_t tx;
+  bool is_some;
+} FfiAccountTransactionsCursor;
+
 struct PointerResult_FfiVec_FfiTransaction_____FfiOperationError sequencer_ffi_query_transactions_by_account(const struct SequencerServiceFFI *sequencer,
                                                                                                              FfiAccountId account_id,
-                                                                                                             uint64_t offset,
-                                                                                                             uint64_t limit);
+                                                                                                             FfiAccountTransactionsCursor cursor,
+                                                                                                             uint64_t limit,
+                                                                                                             bool newest_first,
+                                                                                                             FfiAccountTransactionsCursor *next_cursor);
 
 /**
  * Query the block id by transaction hash from sequencer.
@@ -3114,6 +3124,34 @@ enum FfiOperationError wallet_ffi_transfer_public(struct WalletHandle *handle,
                                                   const struct FfiBytes32 *to,
                                                   const uint8_t (*amount)[16],
                                                   struct FfiTransferResult *out_result);
+
+/**
+ * Send a public token transfer to a recipient identified by its initial key.
+ *
+ * This supports the first credit of a public account whose signing key is not held
+ * by the sending wallet, using the same admission logic as the wallet CLI.
+ *
+ * # Memory
+ * The result must be freed with `wallet_ffi_free_transfer_result()`.
+ *
+ * # Safety
+ * - `handle` must be a valid wallet handle from `wallet_ffi_create_new` or `wallet_ffi_open`
+ * - `from` must be a valid pointer to a `FfiBytes32` struct
+ * - `to_initial_key` must be a valid pointer to a `FfiSigningKeyState` struct
+ * - `amount` must be a valid pointer to a `[u8; 16]` array
+ * - `out_result` must be a valid pointer to a `FfiTransferResult` struct
+ */
+enum FfiOperationError wallet_ffi_transfer_public_with_initial_key(struct WalletHandle *handle,
+                                                                   const struct FfiBytes32 *from,
+                                                                   const struct FfiSigningKeyState *to_initial_key,
+                                                                   const uint8_t (*amount)[16],
+                                                                   struct FfiTransferResult *out_result);
+
+enum FfiOperationError wallet_ffi_transfer_public_with_initial_key_checked(struct WalletHandle *handle,
+                                                                           const struct FfiBytes32 *from,
+                                                                           const struct FfiAccountIdentity *to,
+                                                                           const uint8_t (*amount)[16],
+                                                                           struct FfiTransferResult *out_result);
 
 /**
  * Send a shielded token transfer.

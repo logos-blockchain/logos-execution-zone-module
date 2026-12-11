@@ -1,3 +1,4 @@
+#include <utility>
 #include "lez_core_module.h"
 #include "lez_core_ffi_marshalling.h"
 
@@ -630,6 +631,66 @@ std::string LEZCoreModule::transfer_public(
     if (error != FfiOperationError_Success) {
         fprintf(stderr, "transfer_public: wallet FFI error %d\n", error);
         return transferResultToJson(nullptr, "transfer_public: wallet FFI error " + std::to_string(error));
+    }
+    std::string resultJson = transferResultToJson(&result, std::string());
+    wallet_ffi_free_transfer_result(&result);
+    return resultJson;
+}
+
+std::string LEZCoreModule::transfer_public_with_initial_key(
+    const std::string& from_hex,
+    const std::string& expected_to_hex,
+    const std::string& to_initial_key_hex,
+    const std::string& amount_le16_hex,
+    const std::string& fee_params_json,
+    const bool dry_run
+) {
+    const SendOptions options(walletHandle, fee_params_json, dry_run);
+    if (!options.error().empty()) {
+        return transferResultToJson(nullptr, "transfer_public_with_initial_key: " + options.error());
+    }
+
+    FfiBytes32 fromId{};
+    FfiAccountIdentity recipient{};
+    recipient.kind = FfiAccountIdentityKind_PublicForeign;
+    recipient.initial_key.key_type = FfiKeyType_Schnorr;
+
+    if (!hexToBytes32(expected_to_hex, &recipient.account_id)) {
+        return transferResultToJson(nullptr,
+            "transfer_public_with_initial_key: invalid expected recipient account id");
+    }
+    if (!hexToBytes32(from_hex, &fromId)) {
+        return transferResultToJson(nullptr,
+            "transfer_public_with_initial_key: invalid sender account id");
+    }
+
+    // SigningKeyState's canonical text encoding is its 33-byte
+    // Borsh representation: Schnorr discriminant (00) + commitment.
+    // Also accept the legacy bare 32-byte commitment.
+    const bool canonical =
+        to_initial_key_hex.size() == 66 &&
+        to_initial_key_hex.compare(0, 2, "00") == 0;
+
+    if ((!canonical && to_initial_key_hex.size() != 64) ||
+        to_initial_key_hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos ||
+        !hexToBytes32(canonical ? to_initial_key_hex.substr(2) : to_initial_key_hex,
+                      &recipient.initial_key.key_commitment)) {
+        return transferResultToJson(nullptr,
+            "transfer_public_with_initial_key: invalid recipient initial key hex; "
+            "expected 00-prefixed 66-character Schnorr encoding or 64-character commitment");
+    }
+
+    uint8_t amount[16];
+    if (!hexToU128(amount_le16_hex, &amount)) {
+        fprintf(stderr, "transfer_public_with_initial_key: amount_le16_hex must be 32 hex characters (16 bytes)\n");
+        return transferResultToJson(nullptr, "transfer_public_with_initial_key: amount_le16_hex must be 32 hex characters (16 bytes)");
+    }
+
+    FfiTransferResult result{};
+    const FfiOperationError error = wallet_ffi_transfer_public_with_initial_key_checked(walletHandle, &fromId, &recipient, &amount, &result);
+    if (error != FfiOperationError_Success) {
+        fprintf(stderr, "transfer_public_with_initial_key: wallet FFI error %d\n", error);
+        return transferResultToJson(nullptr, "transfer_public_with_initial_key: wallet FFI error " + std::to_string(error));
     }
     std::string resultJson = transferResultToJson(&result, std::string());
     wallet_ffi_free_transfer_result(&result);
@@ -1826,19 +1887,70 @@ std::string LEZCoreModule::getTransactionsByAccount(
         return {};
     }
 
-    PointerResult_FfiVec_FfiTransaction_____FfiOperationError res =
-        sequencer_ffi_query_transactions_by_account(sequencerHandle, id, offsetNum, limitNum);
-    if (res.error != FfiOperationError_Success) {
-        fprintf(stderr, "getTransactionsByAccount failed : sequencer FFI error %d\n", res.error);
-        return {};
+    // Preserve the public offset-based API over the FFI's cursor pagination.
+    // Offsets count matching transactions in oldest-first order.
+    if (limitNum == 0) {
+        return "[]";
     }
 
+    FfiAccountTransactionsCursor cursor{};
+    uint64_t remainingOffset = offsetNum;
+    uint64_t remainingLimit = limitNum;
     nlohmann::json arr = nlohmann::json::array();
-    for (uintptr_t i = 0; i < res.value->len; ++i) {
-        nlohmann::json tx = ffiTransactionToJson(res.value->entries[i]);
-        attachReceipt(sequencerHandle, tx);
-        arr.push_back(tx);
+
+    while (remainingLimit > 0) {
+        constexpr uint64_t maxPageSize = 100;
+        const uint64_t skip = std::min(remainingOffset, maxPageSize);
+        const uint64_t pageLimit =
+            skip + std::min(remainingLimit, maxPageSize - skip);
+
+        FfiAccountTransactionsCursor next{};
+        const auto res = sequencer_ffi_query_transactions_by_account(
+            sequencerHandle, id, cursor, pageLimit, false, &next);
+
+        std::unique_ptr<FfiVec_FfiTransaction,
+                        decltype(&primitives_ffi_free_ffi_transaction_vec)>
+            page(res.value, primitives_ffi_free_ffi_transaction_vec);
+
+        if (res.error != FfiOperationError_Success || !page) {
+            fprintf(stderr, "getTransactionsByAccount failed : sequencer FFI error %d\n", res.error);
+            return {};
+        }
+
+        if (page->len > pageLimit ||
+            (page->len != 0 && !page->entries)) {
+            fprintf(stderr, "getTransactionsByAccount failed : invalid transaction page\n");
+            return {};
+        }
+
+        for (uintptr_t i = 0; i < page->len; ++i) {
+            if (remainingOffset > 0) {
+                --remainingOffset;
+                continue;
+            }
+            if (remainingLimit == 0) {
+                break;
+            }
+
+            nlohmann::json tx = ffiTransactionToJson(page->entries[i]);
+            attachReceipt(sequencerHandle, tx);
+            arr.push_back(std::move(tx));
+            --remainingLimit;
+        }
+
+        if (remainingLimit == 0 || !next.is_some) {
+            break;
+        }
+
+        if (page->len == 0 ||
+            (cursor.is_some &&
+             (next.entry < cursor.entry ||
+              (next.entry == cursor.entry && next.tx <= cursor.tx)))) {
+            fprintf(stderr, "getTransactionsByAccount failed : pagination cursor did not advance\n");
+            return {};
+        }
+
+        cursor = next;
     }
-    primitives_ffi_free_ffi_transaction_vec(res.value);
     return jsonToCompactString(arr);
 }
