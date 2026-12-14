@@ -18,7 +18,10 @@
       inputs.rust-overlay.follows = "lez-rust-overlay";
     };
     # Node 0.4.0, the node the zone SDK's module backend in logos-execution-zone pins.
-    blockchain_module.url = "github:logos-blockchain/logos-blockchain-module?ref=0.4.0";
+    blockchain_module = {
+      url = "github:logos-blockchain/logos-blockchain-module?ref=0.4.0";
+      inputs.logos-module-builder.follows = "logos-module-builder";
+    };
   };
 
   outputs = inputs@{ logos-module-builder, ... }:
