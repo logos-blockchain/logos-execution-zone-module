@@ -46,6 +46,14 @@ extern std::atomic<int> sequencerStops;
 extern FeeSettings feeSettings;
 extern FeeSettings feeSettingsAtLastSend;
 
+// The last public account import's secret, and the last signed message's account and bytes,
+// copied while the call's pointers were valid.
+extern std::string lastImportedSecretHex;
+extern FfiBytes32 lastSigningAccountId;
+extern std::vector<uint8_t> lastSignedMessage;
+// Witness entries freed with wallet_ffi_free_witness_entry.
+extern int witnessEntriesFreed;
+
 } // namespace MockWalletFfiCapture
 
 #endif // MOCK_CORE_FFI_CAPTURE_H
