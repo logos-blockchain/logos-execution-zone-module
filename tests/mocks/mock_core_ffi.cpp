@@ -544,6 +544,19 @@ FfiOperationError wallet_ffi_resolve_private_account(WalletHandle *handle, FfiBy
     return fillPrivateAccountIdentity("wallet_ffi_resolve_private_account", out_account_identity);
 }
 
+// Not LEZ's derivation (a hash), but simple enough for a test to name the PDA: each byte is the
+// program's byte XOR the seed's byte rotated left by one bit. Not symmetric, so swapped arguments
+// give another account (program 0xCC.., seed 0xDD.. -> 0x77..; swapped -> 0x44..).
+FfiBytes32 wallet_ffi_account_id_for_public_pda(FfiBytes32 program_account_id, FfiPdaSeed pda_seed) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_account_id_for_public_pda");
+    FfiBytes32 account_id{};
+    for (size_t i = 0; i < sizeof(account_id.data); ++i) {
+        const uint8_t seed = pda_seed.data[i];
+        account_id.data[i] = program_account_id.data[i] ^ static_cast<uint8_t>((seed << 1) | (seed >> 7));
+    }
+    return account_id;
+}
+
 void wallet_ffi_free_account_identity(FfiAccountIdentity *account_identity){
     LOGOS_CMOCK_RECORD("wallet_ffi_free_account_identity");
     if (account_identity && account_identity->viewing_public_key) {

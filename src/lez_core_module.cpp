@@ -39,7 +39,9 @@ namespace {
             mention.identity = identities[i];
             // Left false, the wallet strips the account's authorization and signature. Authorize, as
             // `select_program_actor_state` does; the wallet itself demotes a PublicNoSign identity.
-            mention.authorizes = true;
+            // A public PDA has no key to authorize with, and LEZ mentions one without authorization.
+            mention.authorizes =
+                identities[i].kind != FfiAccountIdentityKind::FfiAccountIdentityKind_PublicPda;
 
             const bool hasOverride =
                 !actor_state_program_account_ids_hex.empty() && !actor_state_program_account_ids_hex[i].empty();
@@ -61,7 +63,7 @@ namespace {
 
     // Identities for one private send. Those resolved by the wallet FFI hold Rust allocations
     // and go back through `wallet_ffi_free_account_identity`; foreign ones point at viewing keys
-    // held here instead, so they must never reach it.
+    // held here instead, and public PDAs own no allocation, so they must never reach it.
     struct PrivateSendAccounts {
         std::vector<FfiAccountIdentity> identities;
         std::vector<bool> resolved_by_ffi;
@@ -81,6 +83,12 @@ namespace {
         void addResolved(const FfiAccountIdentity& identity) {
             identities.push_back(identity);
             resolved_by_ffi.push_back(true);
+        }
+
+        // Built here from plain fields; it owns nothing.
+        void addLocal(const FfiAccountIdentity& identity) {
+            identities.push_back(identity);
+            resolved_by_ffi.push_back(false);
         }
 
         void addForeign(FfiAccountIdentity identity, std::vector<uint8_t> viewing_key) {
@@ -153,6 +161,39 @@ namespace {
                 return false;
             }
             accounts.addForeign(identity, std::move(viewing_key));
+            return true;
+        }
+
+        if (kind == JsonKeys::KindPublicPda) {
+            // A program's public PDA, which that program claims or writes through its seed.
+            FfiAccountIdentity identity{};
+            identity.kind = FfiAccountIdentityKind::FfiAccountIdentityKind_PublicPda;
+            if (!doc.contains(JsonKeys::Program) || !doc[JsonKeys::Program].is_string() ||
+                !hexToBytes32(doc[JsonKeys::Program].get<std::string>(), &identity.authority)) {
+                error = "public_pda needs a 32-byte \"program\"";
+                return false;
+            }
+            if (!doc.contains(JsonKeys::Seed) || !doc[JsonKeys::Seed].is_string() ||
+                !hexToBytes32(doc[JsonKeys::Seed].get<std::string>(), &identity.seed)) {
+                error = "public_pda needs a 32-byte \"seed\"";
+                return false;
+            }
+            identity.account_id = wallet_ffi_account_id_for_public_pda(identity.authority, identity.seed);
+            // A given "account_id" must be that PDA. The wallet requires it too, but would refuse the
+            // whole send with a bare FFI error; refused here, the error names the entry.
+            if (doc.contains(JsonKeys::AccountId)) {
+                FfiBytes32 id{};
+                if (!doc[JsonKeys::AccountId].is_string() ||
+                    !hexToBytes32(doc[JsonKeys::AccountId].get<std::string>(), &id)) {
+                    error = "public_pda \"account_id\", when given, must be 32 bytes";
+                    return false;
+                }
+                if (std::memcmp(id.data, identity.account_id.data, sizeof(id.data)) != 0) {
+                    error = "public_pda \"account_id\" is not the PDA of its \"program\" and \"seed\"";
+                    return false;
+                }
+            }
+            accounts.addLocal(identity);
             return true;
         }
 

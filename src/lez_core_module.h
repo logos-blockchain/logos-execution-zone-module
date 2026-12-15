@@ -125,7 +125,10 @@ public:
     //   {"kind": "public", "account_id": hex}          a public account this wallet signs for
     //   {"kind": "public_no_sign", "account_id": hex}  a public account mentioned without signing
     //   {"kind": "private_foreign", "nullifier_public_key": hex, "viewing_public_key": hex} a new private account under another user's keys
+    //   {"kind": "public_pda", "program": hex, "seed": hex} a program's public PDA, claimed or written by its seed
     // "private_foreign" takes the keys as `get_private_account_keys` returns them;
+    // "public_pda" takes the program's account id (not its image id); an optional "account_id" must be
+    // that PDA. A PDA the transaction may create needs this kind, and then every entry for it must use it.
     // The other arguments are as for `send_generic_private_transaction`.
     std::string send_generic_private_transaction_with_accounts(const std::vector<std::string>& accounts_json, const uint64_t root_mention, const std::vector<uint8_t>& message, const std::vector<uint8_t>& program_elf, const std::string& program_kind_json, const std::vector<std::vector<uint8_t>>& program_dependencies, const std::vector<std::string>& dependency_kinds_json, const std::vector<std::string>& actor_state_program_account_ids_hex, const std::string& fee_params_json, bool dry_run);
     // Deploys `program_elf` via `program_loader`: one write-once segment account per
