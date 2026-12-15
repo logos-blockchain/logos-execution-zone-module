@@ -179,8 +179,8 @@ namespace {
                 return false;
             }
             identity.account_id = wallet_ffi_account_id_for_public_pda(identity.authority, identity.seed);
-            // A given "account_id" must be that PDA. The wallet requires it too, but would refuse the
-            // whole send with a bare FFI error; refused here, the error names the entry.
+            // A given "account_id" must be that PDA. The wallet only ever sees the derived id, so a
+            // wrong one would otherwise go unnoticed.
             if (doc.contains(JsonKeys::AccountId)) {
                 FfiBytes32 id{};
                 if (!doc[JsonKeys::AccountId].is_string() ||
