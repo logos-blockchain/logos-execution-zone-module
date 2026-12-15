@@ -18,6 +18,8 @@ logos_module(
         src/lez_core_module.cpp
         src/lez_core_ffi_marshalling.h
         src/lez_core_ffi_marshalling.cpp
+        src/lez_chain_checkpoints.h
+        src/lez_chain_checkpoints.cpp
     EXTERNAL_LIBS
         core_ffi
 )

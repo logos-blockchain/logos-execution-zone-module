@@ -20,6 +20,8 @@ extern "C" {
 #include <thread>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
+#include <vector>
 
 namespace MockWalletFfiCapture {
 std::vector<FfiAccountMention> lastMentions;
@@ -37,6 +39,56 @@ bool nextTransactionFound = false;
 uint64_t nextTransactionBlockId = 0;
 uint8_t lastLookupHash[32] = {};
 int liveLookupTransactions = 0;
+FfiChainHead nextChainHead{};
+FfiBlockHeaderLookup nextHeaderLookup{};
+std::atomic<bool> concurrentHeaderReplies{false};
+std::atomic<bool> firstHeaderEntered{false};
+std::atomic<bool> releaseFirstHeader{false};
+std::atomic<int> concurrentHeaderCalls{0};
+FfiBlockHeaderLookup firstHeaderReply{};
+FfiBlockHeaderLookup secondHeaderReply{};
+bool nextBlockFound = false;
+MockBlockSpec nextBlock;
+FfiChainProvenance nextProvenance{};
+FfiTransactionInclusion nextInclusion{};
+FfiChainViolation nextViolation = FfiChainViolation_None;
+uint64_t lastChainBlockId = 0;
+uint64_t lastChainDeadlineMs = 0;
+int liveBlockLookups = 0;
+
+void fillMockBlockLookup(FfiBlockLookup* out) {
+    const MockBlockSpec& spec = nextBlock;
+    auto* block = new FfiBlock{};
+    block->header.block_id = spec.block_id;
+    std::memset(block->header.hash.data, spec.hash_byte, 32);
+    std::memset(block->header.prev_block_hash.data, 0x11, 32);
+    block->header.timestamp = spec.timestamp;
+    block->bedrock_status = spec.status;
+    const size_t n = spec.roles.size();
+    block->body.entries = n ? new FfiTransaction[n]{} : nullptr;
+    block->body.len = n;
+    block->body.capacity = n;
+    for (size_t i = 0; i < n; ++i) {
+        auto* body = new FfiPublicTransactionBody{};
+        body->hash.data[0] = static_cast<uint8_t>(i);
+        block->body.entries[i].kind = FfiTransactionKind_Public;
+        block->body.entries[i].body.public_body = body;
+        block->body.entries[i].body.private_body = nullptr;
+    }
+    const size_t r = spec.receipts.size();
+    block->receipts.entries = r ? new FfiTransactionReceipt[r] : nullptr;
+    block->receipts.len = r;
+    block->receipts.capacity = r;
+    std::copy(spec.receipts.begin(), spec.receipts.end(), block->receipts.entries);
+    out->found = true;
+    out->block = block;
+    out->roles.entries = n ? new FfiTransactionRole[n] : nullptr;
+    out->roles.len = n;
+    out->roles.capacity = n;
+    std::copy(spec.roles.begin(), spec.roles.end(), out->roles.entries);
+    out->provenance = nextProvenance;
+    ++liveBlockLookups;
+}
 } // namespace MockWalletFfiCapture
 
 namespace {
@@ -663,6 +715,118 @@ void wallet_ffi_free_transaction_lookup(FfiTransactionLookup* lookup) {
         --MockWalletFfiCapture::liveLookupTransactions;
     }
     *lookup = FfiTransactionLookup{false, 0, nullptr};
+}
+
+// T32-U2 chain lookups. Each mirrors core_ffi: the output is reset first, filled on success, and
+// carries the violation on an InconsistentResponse.
+
+FfiOperationError wallet_ffi_get_chain_head(WalletHandle*, uint64_t deadline_ms, FfiChainHead* out_head) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_get_chain_head");
+    if (!out_head) {
+        return FfiOperationError_NullPointer;
+    }
+    MockWalletFfiCapture::lastChainDeadlineMs = deadline_ms;
+    *out_head = FfiChainHead{};
+    out_head->status = FfiChainHeadStatus_Empty;
+    const int err = LogosCMockStore::instance().getReturn<int>("wallet_ffi_get_chain_head");
+    if (err == 0) {
+        *out_head = MockWalletFfiCapture::nextChainHead;
+    } else if (err == FfiOperationError_InconsistentResponse) {
+        out_head->violation = MockWalletFfiCapture::nextViolation;
+    }
+    return static_cast<FfiOperationError>(err);
+}
+
+FfiOperationError wallet_ffi_get_block_header(WalletHandle*, uint64_t block_id, uint64_t deadline_ms, FfiBlockHeaderLookup* out_lookup) {
+    if (MockWalletFfiCapture::concurrentHeaderReplies.load()) {
+        if (!out_lookup) {
+            return FfiOperationError_NullPointer;
+        }
+        const int call = MockWalletFfiCapture::concurrentHeaderCalls.fetch_add(1);
+        if (call == 0) {
+            MockWalletFfiCapture::firstHeaderEntered.store(true);
+            while (!MockWalletFfiCapture::releaseFirstHeader.load()) {
+                std::this_thread::yield();
+            }
+            *out_lookup = MockWalletFfiCapture::firstHeaderReply;
+        } else {
+            *out_lookup = MockWalletFfiCapture::secondHeaderReply;
+        }
+        return FfiOperationError_Success;
+    }
+    LOGOS_CMOCK_RECORD("wallet_ffi_get_block_header");
+    if (!out_lookup) {
+        return FfiOperationError_NullPointer;
+    }
+    MockWalletFfiCapture::lastChainBlockId = block_id;
+    MockWalletFfiCapture::lastChainDeadlineMs = deadline_ms;
+    *out_lookup = FfiBlockHeaderLookup{};
+    const int err = LogosCMockStore::instance().getReturn<int>("wallet_ffi_get_block_header");
+    if (err == 0) {
+        *out_lookup = MockWalletFfiCapture::nextHeaderLookup;
+    } else if (err == FfiOperationError_InconsistentResponse) {
+        out_lookup->violation = MockWalletFfiCapture::nextViolation;
+    }
+    return static_cast<FfiOperationError>(err);
+}
+
+FfiOperationError wallet_ffi_get_block(WalletHandle*, uint64_t block_id, uint64_t deadline_ms, FfiBlockLookup* out_lookup) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_get_block");
+    if (!out_lookup) {
+        return FfiOperationError_NullPointer;
+    }
+    MockWalletFfiCapture::lastChainBlockId = block_id;
+    MockWalletFfiCapture::lastChainDeadlineMs = deadline_ms;
+    *out_lookup = FfiBlockLookup{};
+    const int err = LogosCMockStore::instance().getReturn<int>("wallet_ffi_get_block");
+    if (err == 0) {
+        out_lookup->provenance = MockWalletFfiCapture::nextProvenance;
+        if (MockWalletFfiCapture::nextBlockFound) {
+            MockWalletFfiCapture::fillMockBlockLookup(out_lookup);
+        }
+    } else if (err == FfiOperationError_InconsistentResponse) {
+        out_lookup->violation = MockWalletFfiCapture::nextViolation;
+    }
+    return static_cast<FfiOperationError>(err);
+}
+
+void wallet_ffi_free_block_lookup(FfiBlockLookup* lookup) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_free_block_lookup");
+    if (!lookup) {
+        return;
+    }
+    if (lookup->block) {
+        FfiBlock* block = lookup->block;
+        for (uintptr_t i = 0; i < block->body.len; ++i) {
+            delete block->body.entries[i].body.public_body;
+        }
+        delete[] block->body.entries;
+        delete[] block->receipts.entries;
+        delete block;
+        --MockWalletFfiCapture::liveBlockLookups;
+    }
+    delete[] lookup->roles.entries;
+    lookup->found = false;
+    lookup->block = nullptr;
+    lookup->roles = FfiVec_FfiTransactionRole{};
+}
+
+FfiOperationError wallet_ffi_get_transaction_inclusion(WalletHandle*, FfiBytes32 tx_hash, uint64_t deadline_ms, FfiTransactionInclusion* out_inclusion) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_get_transaction_inclusion");
+    if (!out_inclusion) {
+        return FfiOperationError_NullPointer;
+    }
+    std::memcpy(MockWalletFfiCapture::lastLookupHash, tx_hash.data, 32);
+    MockWalletFfiCapture::lastChainDeadlineMs = deadline_ms;
+    *out_inclusion = FfiTransactionInclusion{};
+    out_inclusion->status = FfiInclusionStatus_NotFound;
+    const int err = LogosCMockStore::instance().getReturn<int>("wallet_ffi_get_transaction_inclusion");
+    if (err == 0) {
+        *out_inclusion = MockWalletFfiCapture::nextInclusion;
+    } else if (err == FfiOperationError_InconsistentResponse) {
+        out_inclusion->violation = MockWalletFfiCapture::nextViolation;
+    }
+    return static_cast<FfiOperationError>(err);
 }
 
 // === Bridge (L1 Bedrock <-> L2) ===
