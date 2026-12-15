@@ -3,7 +3,10 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+
+#include "lez_chain_checkpoints.h"
 
 #include <logos_json.h>
 #include <logos_module_context.h>
@@ -139,6 +142,69 @@ public:
 
     bool poll_transaction_status(const std::string& tx_hash_hex);
 
+    // === Remote transaction lookups (the wallet's sequencer, by hash) ===
+    // Read-only: nothing is signed, no keys or wallet storage are read, and the sequencer learns
+    // only the hash asked about. `tx_hash_hex` must be exactly 64 hex digits (no 0x, no spaces).
+    // Both always return a JSON object with "status", "tx_hash" (normalised lower-case hex, null
+    // for an invalid hash), "reported_by": "sequencer", "finality": "unproven" and "error": null,
+    // or, when "status" is "error", {"kind", "ffi_error", "message"} with "kind" one of
+    // "invalid_hash", "transport" (unreachable/no answer), "decode" (undecodable reply), "query"
+    // (the sequencer answered with an error), "not_ready" (still bootstrapping; retry later),
+    // "inconsistent" (it answered with another transaction), "wallet_unavailable", "internal".
+    // An error is never an absent record: retry it; do not read it as "not found".
+    //
+    // get_transaction_by_hash: "status" "found" | "not_found" | "error", "block_id" (decimal
+    // string or null), "transaction" (as `getTransaction` renders one, or null).
+    //
+    // get_transaction_receipt: "status" "applied" | "reverted" | "unknown" | "error";
+    // "fee_exempt" (all fee fields zero); "receipt" null unless applied or reverted, else
+    // {"success", "gas_exec", "gas_stor", "fee_base", "tip", "refund", "charged"}, all numbers
+    // exact decimal strings, "charged" = fee_base + tip. A reverted transaction still paid it.
+    // "unknown": the sequencer has no receipt for the hash, which is also the case for a block's
+    // trailing fee and clock transactions. A receipt is what the sequencer reports, not a proof
+    // that the transaction is final.
+    //
+    // Each signature MUST stay on a single line (see getTransactionsByAccount).
+    std::string get_transaction_by_hash(const std::string& tx_hash_hex);
+    std::string get_transaction_receipt(const std::string& tx_hash_hex);
+
+    // === Remote block and chain-head discovery at the wallet's sequencer (T32-U2) ===
+    // Read-only, as the transaction lookups above: nothing is signed, no keys or wallet storage are
+    // read, and the sync cursor never moves. Each lookup has a 30 s asynchronous timeout.
+    // Session acquisition, synchronous work and marshalling may extend call duration.
+    // Every reply is a JSON object with "status", "reported_by": "sequencer", "finality":
+    // "unproven", "finality_source": "sequencer_reported", "provenance", "checkpoint" and "error".
+    //   "provenance": endpoint_kind, endpoint_id, endpoint_zone_id,
+    //   endpoint_zone_verification and block_zone_binding ("unbound").
+    //   Endpoint-zone verification does not bind a returned block to that zone.
+    //   Unbound observations establish no trusted checkpoint.
+    //   "checkpoint": unverified_zone for unbound observations; null when no
+    //   checkpoint observation is made. No trusted finalized watermark.
+    //   The ordered checkpoint tracker remains dormant until independently
+    //   bound observations are available. Sequencer finality is never proof.
+    //   Errors: {"kind", "ffi_error", "message", "violation"}, "kind" one of "invalid_block_id",
+    //   "invalid_hash", "invalid_argument", "transport", "decode", "query", "not_ready",
+    //   "inconsistent" ("violation" names the broken rule), "finality_violation",
+    //   "wallet_unavailable", "internal". "unsettled" is not an error: the chain moved during the
+    //   lookup and no claim is made; ask again.
+    // Block JSON: {"block_id", "hash", "prev_block_hash", "timestamp", "bedrock_status":
+    // "pending"|"safe"|"finalized", "transaction_count", "receipt_count"}, numbers as decimal
+    // strings; "bedrock_status" is what the sequencer reports, never proof of finality.
+    // block_id: decimal, no sign, spaces or leading zeros, at most 18446744073709551615.
+    //
+    // get_chain_head: "status" "present"|"empty"|"unsettled"|"error", "head" (block JSON).
+    // get_block_header: "status" "found"|"not_found"|"unsettled"|"error", "block_id", "header" (block JSON).
+    // get_block: as get_block_header, "block" (block JSON plus "transactions": each as
+    //   getTransaction renders it, with "position", "role" ("user"|"bridge_deposit"|
+    //   "system_upgrade"|"fee"|"clock"|"genesis") and "receipt" (null for fee and clock)).
+    // get_transaction_inclusion: "status" "found"|"not_found"|"unsettled"|"error", "tx_hash",
+    //   "block" {"block_id", "hash"}, "bedrock_status", "position", "role", "outcome"
+    //   "applied"|"reverted"|"none", "fee_exempt", "receipt", all from the one verified block.
+    std::string get_chain_head();
+    std::string get_block_header(const std::string& block_id);
+    std::string get_block(const std::string& block_id);
+    std::string get_transaction_inclusion(const std::string& tx_hash_hex);
+
     // === Bridge (L1 Bedrock <-> L2) ===
     std::string bridge_withdraw(const std::string& from_hex, const std::string& bedrock_account_pk_hex, uint64_t amount, const std::string& fee_params_json, bool dry_run);
 
@@ -184,6 +250,13 @@ public:
 
 private:
     struct SequencerStart;
+    struct ChainHistory;
+    // Finalized checkpoints shared by the chain lookups, created on first use.
+    std::shared_ptr<ChainHistory> chainHistory();
+    uint64_t chainGeneration();
+    chain_checkpoints::Verdict observeBlock(const chain_checkpoints::Observation& observation, uint64_t started_generation);
+    chain_checkpoints::Verdict observeEmptyChain(const chain_checkpoints::Bytes32& zone_id, bool zone_verified,
+                                                 const chain_checkpoints::Bytes32& endpoint_id, uint64_t started_generation);
     // Takes over the sequencer of a start that has finished, waiting up to `wait_ms` for it.
     void adoptSequencerStart(int64_t wait_ms);
     // Whether a start is still running, stopped or not. It holds the storage open until it ends.
@@ -195,6 +268,8 @@ private:
     std::shared_ptr<SequencerStart> pendingStart;
     // A start that was stopped before it finished; it holds the storage until it does.
     std::shared_ptr<SequencerStart> abandonedStart;
+    std::mutex chainHistoryMutex;
+    std::shared_ptr<ChainHistory> chainHistoryState;
     int64_t lastStartError = 0;
 };
 // clang-format on

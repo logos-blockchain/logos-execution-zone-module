@@ -10,9 +10,11 @@ logos_test(
     MODULE_SOURCES
         ../src/lez_core_module.cpp
         ../src/lez_core_ffi_marshalling.cpp
+        ../src/lez_chain_checkpoints.cpp
     TEST_SOURCES
         main.cpp
         test_lez_core.cpp
+        test_lez_chain_checkpoints.cpp
     MOCK_C_SOURCES
         mocks/mock_core_ffi.cpp
     EXTRA_INCLUDES
@@ -38,6 +40,7 @@ if(CORE_FFI_PATH)
         MODULE_SOURCES
             ../src/lez_core_module.cpp
             ../src/lez_core_ffi_marshalling.cpp
+            ../src/lez_chain_checkpoints.cpp
         TEST_SOURCES
             main.cpp
             test_lez_core_integration.cpp

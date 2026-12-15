@@ -1,5 +1,6 @@
 #include "lez_core_module.h"
 #include "lez_core_ffi_marshalling.h"
+#include "lez_chain_checkpoints.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1127,6 +1128,545 @@ bool LEZCoreModule::poll_transaction_status(const std::string& tx_hash_hex) {
     }
 
     return is_found;
+}
+
+// === Remote transaction lookups ===
+
+namespace {
+
+// Every lookup answer carries these, so a caller never mistakes a receipt for finality.
+nlohmann::json lookupEnvelope(const std::string& status) {
+    nlohmann::json out;
+    out["status"] = status;
+    out["tx_hash"] = nullptr;
+    out["reported_by"] = "sequencer";
+    out["finality"] = "unproven";
+    out["error"] = nullptr;
+    return out;
+}
+
+// Exactly 64 hex digits: no prefix, no whitespace. Anything looser is refused rather than guessed.
+bool parseTxHash(const std::string& tx_hash_hex, FfiBytes32* out) {
+    return isHex(tx_hash_hex, 64) && hexToBytes32(tx_hash_hex, out);
+}
+
+const char* lookupErrorKind(FfiOperationError error) {
+    switch (error) {
+    case FfiOperationError_NetworkError:
+        return "transport";
+    case FfiOperationError_SerializationError:
+        return "decode";
+    case FfiOperationError_QueryError:
+        return "query";
+    case FfiOperationError_NullPointer:
+        return "wallet_unavailable";
+    case FfiOperationError_SequencerNotReady:
+        return "not_ready";
+    case FfiOperationError_InconsistentResponse:
+        return "inconsistent";
+    default:
+        return "internal";
+    }
+}
+
+std::string lookupError(nlohmann::json out, const char* method, const std::string& kind, int ffi_error) {
+    nlohmann::json error;
+    error["kind"] = kind;
+    if (ffi_error >= 0) {
+        error["ffi_error"] = ffi_error;
+        error["message"] = std::string(method) + ": wallet FFI error " + std::to_string(ffi_error);
+    } else {
+        error["ffi_error"] = nullptr;
+        error["message"] = std::string(method) + ": " + kind;
+    }
+    out["status"] = "error";
+    out["error"] = error;
+    fprintf(stderr, "%s\n", error["message"].get<std::string>().c_str());
+    return jsonToCompactString(out);
+}
+
+} // namespace
+
+std::string LEZCoreModule::get_transaction_by_hash(const std::string& tx_hash_hex) {
+    constexpr const char* method = "get_transaction_by_hash";
+    nlohmann::json out = lookupEnvelope("not_found");
+    out["block_id"] = nullptr;
+    out["transaction"] = nullptr;
+
+    FfiBytes32 tx_hash{};
+    if (!parseTxHash(tx_hash_hex, &tx_hash)) {
+        return lookupError(out, method, "invalid_hash", -1);
+    }
+    out["tx_hash"] = bytes32ToHex(tx_hash);
+
+    FfiTransactionLookup lookup{};
+
+    // The FFI owns the nested allocation. Release it on
+    // every return path, including JSON conversion exceptions.
+    struct LookupGuard {
+        FfiTransactionLookup& value;
+
+        ~LookupGuard() {
+            wallet_ffi_free_transaction_lookup(&value);
+        }
+    } guard{lookup};
+    const FfiOperationError error = wallet_ffi_get_transaction(walletHandle, tx_hash, &lookup);
+    if (error != FfiOperationError_Success) {
+        return lookupError(out, method, lookupErrorKind(error), static_cast<int>(error));
+    }
+    if (lookup.found != (lookup.transaction != nullptr)) {
+        return lookupError(out, method, "internal", -1);
+    }
+    if (lookup.found) {
+        out["status"] = "found";
+        out["block_id"] = u64ToString(lookup.block_id);
+        out["transaction"] = ffiTransactionToJson(*lookup.transaction);
+    }
+    return jsonToCompactString(out);
+}
+
+std::string LEZCoreModule::get_transaction_receipt(const std::string& tx_hash_hex) {
+    constexpr const char* method = "get_transaction_receipt";
+    nlohmann::json out = lookupEnvelope("unknown");
+    out["fee_exempt"] = false;
+    out["receipt"] = nullptr;
+
+    FfiBytes32 tx_hash{};
+    if (!parseTxHash(tx_hash_hex, &tx_hash)) {
+        return lookupError(out, method, "invalid_hash", -1);
+    }
+    out["tx_hash"] = bytes32ToHex(tx_hash);
+
+    FfiTransactionReceiptLookup lookup{};
+    const FfiOperationError error = wallet_ffi_get_transaction_receipt(walletHandle, tx_hash, &lookup);
+    if (error != FfiOperationError_Success) {
+        return lookupError(out, method, lookupErrorKind(error), static_cast<int>(error));
+    }
+    switch (rawEnum(lookup.status)) {
+    case FfiReceiptStatus_Unknown:
+        return jsonToCompactString(out);
+    case FfiReceiptStatus_Applied:
+        out["status"] = "applied";
+        break;
+    case FfiReceiptStatus_Reverted:
+        out["status"] = "reverted";
+        break;
+    default:
+        return lookupError(out, method, "internal", -1);
+    }
+    out["fee_exempt"] = lookup.fee_exempt;
+    out["receipt"] = ffiReceiptToJson(lookup.receipt);
+    return jsonToCompactString(out);
+}
+
+// === Remote block and chain-head discovery (T32-U2) ===
+
+struct LEZCoreModule::ChainHistory {
+    chain_checkpoints::OrderedChainCheckpoints ordered;
+};
+
+namespace {
+
+// Async lookup timeout, including zone queries and retries.
+constexpr uint64_t kChainLookupDeadlineMs = 30000;
+
+using OwnedBlockLookup = FfiOwned<FfiBlockLookup, wallet_ffi_free_block_lookup>;
+
+// Exactly a u64 in decimal: no sign, whitespace, leading zeros or exponent.
+bool parseBlockId(const std::string& text, uint64_t* out) {
+    if (text.empty() || text.size() > 20 || (text.size() > 1 && text[0] == '0')) {
+        return false;
+    }
+    uint64_t value = 0;
+    for (const char c : text) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        const uint64_t digit = static_cast<uint64_t>(c - '0');
+        if (value > (UINT64_MAX - digit) / 10) {
+            return false;
+        }
+        value = value * 10 + digit;
+    }
+    *out = value;
+    return true;
+}
+
+const char* chainErrorKind(FfiOperationError error) {
+    switch (error) {
+    case FfiOperationError_InvalidArgument:
+        return "invalid_argument";
+    default:
+        return lookupErrorKind(error);
+    }
+}
+
+nlohmann::json chainEnvelope(const std::string& status) {
+    nlohmann::json out = lookupEnvelope(status);
+    out.erase("tx_hash");
+    out["finality_source"] = "sequencer_reported";
+    out["provenance"] = nullptr;
+    out["checkpoint"] = nullptr;
+    return out;
+}
+
+std::string chainError(nlohmann::json out, const char* method, FfiOperationError error, const FfiChainViolation& violation) {
+    const std::string kind = chainErrorKind(error);
+    out["status"] = "error";
+    nlohmann::json detail;
+    detail["kind"] = kind;
+    detail["ffi_error"] = static_cast<int>(error);
+    detail["message"] = std::string(method) + ": wallet FFI error " + std::to_string(static_cast<int>(error));
+    detail["violation"] = error == FfiOperationError_InconsistentResponse ? nlohmann::json(chainViolationName(violation))
+                                                                          : nlohmann::json(nullptr);
+    out["error"] = detail;
+    fprintf(stderr, "%s\n", detail["message"].get<std::string>().c_str());
+    return jsonToCompactString(out);
+}
+
+std::string localError(nlohmann::json out, const char* method, const std::string& kind) {
+    out["status"] = "error";
+    out["error"] = {{"kind", kind},
+                    {"ffi_error", nullptr},
+                    {"message", std::string(method) + ": " + kind},
+                    {"violation", nullptr}};
+    fprintf(stderr, "%s: %s\n", method, kind.c_str());
+    return jsonToCompactString(out);
+}
+
+chain_checkpoints::Bytes32 toBytes(const FfiBytes32& bytes) {
+    chain_checkpoints::Bytes32 out{};
+    std::copy(std::begin(bytes.data), std::end(bytes.data), out.begin());
+    return out;
+}
+
+bool reportedStatus(const FfiBedrockStatus& status, chain_checkpoints::ReportedStatus* out) {
+    switch (rawEnum(status)) {
+    case FfiBedrockStatus_Pending:
+        *out = chain_checkpoints::ReportedStatus::Pending;
+        return true;
+    case FfiBedrockStatus_Safe:
+        *out = chain_checkpoints::ReportedStatus::Safe;
+        return true;
+    case FfiBedrockStatus_Finalized:
+        *out = chain_checkpoints::ReportedStatus::Finalized;
+        return true;
+    }
+    return false;
+}
+
+chain_checkpoints::Observation observationOf(const FfiChainProvenance& provenance, uint64_t block_id) {
+    chain_checkpoints::Observation observation;
+    observation.zone_id = toBytes(provenance.endpoint_zone_id);
+    // Endpoint identity does not bind a block to that zone.
+    observation.zone_verified = false;
+    observation.endpoint_id = toBytes(provenance.endpoint_id);
+    observation.block_id = block_id;
+    return observation;
+}
+
+// Checks one observation against the history; a violation ends the call as an error that names
+// both the recorded and the observed block, and the reply carries no block data.
+bool checkpointVerdict(nlohmann::json& out, const char* method, const chain_checkpoints::Verdict& verdict,
+                       const chain_checkpoints::Observation& observation, std::string* error_reply) {
+    nlohmann::json checkpoint;
+    checkpoint["verdict"] = chain_checkpoints::verdictName(verdict.kind);
+    checkpoint["finalized_watermark"] =
+        verdict.watermark ? nlohmann::json(u64ToString(*verdict.watermark)) : nlohmann::json(nullptr);
+    if (verdict.kind != chain_checkpoints::VerdictKind::FinalityViolation) {
+        out["checkpoint"] = checkpoint;
+        return true;
+    }
+    checkpoint["reason"] = verdict.reason;
+    checkpoint["block_id"] = u64ToString(observation.block_id);
+    checkpoint["observed"] = {{"present", observation.present},
+                              {"hash", observation.present ? nlohmann::json(bytesToHex(observation.hash.data(), 32))
+                                                           : nlohmann::json(nullptr)},
+                              {"endpoint_id", bytesToHex(observation.endpoint_id.data(), 32)}};
+    checkpoint["recorded"] =
+        verdict.recorded ? nlohmann::json({{"hash", bytesToHex(verdict.recorded->hash.data(), 32)},
+                                           {"endpoint_id", bytesToHex(verdict.recorded->endpoint_id.data(), 32)}})
+                         : nlohmann::json(nullptr);
+    out["checkpoint"] = checkpoint;
+    out["status"] = "error";
+    out["error"] = {{"kind", "finality_violation"},
+                    {"ffi_error", nullptr},
+                    {"message", std::string(method) + ": finality violation: " + verdict.reason},
+                    {"violation", nullptr}};
+    fprintf(stderr, "%s: finality violation: %s\n", method, verdict.reason.c_str());
+    *error_reply = jsonToCompactString(out);
+    return false;
+}
+
+} // namespace
+
+std::shared_ptr<LEZCoreModule::ChainHistory> LEZCoreModule::chainHistory() {
+    std::lock_guard<std::mutex> lock(chainHistoryMutex);
+    if (!chainHistoryState) {
+        chainHistoryState = std::make_shared<ChainHistory>();
+    }
+    return chainHistoryState;
+}
+
+uint64_t LEZCoreModule::chainGeneration() {
+    return chainHistory()->ordered.beginObservation();
+}
+
+chain_checkpoints::Verdict LEZCoreModule::observeBlock(const chain_checkpoints::Observation& observation,
+                                                       uint64_t started_generation) {
+    return chainHistory()->ordered.observe(observation, started_generation);
+}
+
+chain_checkpoints::Verdict LEZCoreModule::observeEmptyChain(const chain_checkpoints::Bytes32& zone_id,
+                                                            bool zone_verified,
+                                                            const chain_checkpoints::Bytes32& endpoint_id,
+                                                            uint64_t started_generation) {
+    return chainHistory()->ordered.observeEmptyChain(zone_id, zone_verified, endpoint_id, started_generation);
+}
+
+std::string LEZCoreModule::get_chain_head() {
+    constexpr const char* method = "get_chain_head";
+    nlohmann::json out = chainEnvelope("empty");
+    out["head"] = nullptr;
+    const uint64_t started_generation = chainGeneration();
+
+    FfiChainHead head{};
+    const FfiOperationError error = wallet_ffi_get_chain_head(walletHandle, kChainLookupDeadlineMs, &head);
+    if (error != FfiOperationError_Success) {
+        return chainError(out, method, error, head.violation);
+    }
+    if (rawEnum(head.provenance.block_zone_binding) != FfiZoneBinding_Unbound) {
+        return localError(out, method, "internal");
+    }
+    out["provenance"] = chainProvenanceToJson(head.provenance);
+    switch (rawEnum(head.status)) {
+    case FfiChainHeadStatus_Empty: {
+        const auto verdict = observeEmptyChain(
+            toBytes(head.provenance.endpoint_zone_id), false,
+            toBytes(head.provenance.endpoint_id), started_generation);
+        std::string error_reply;
+        if (!checkpointVerdict(out, method, verdict, observationOf(head.provenance, 0), &error_reply)) {
+            return error_reply;
+        }
+        if (verdict.kind == chain_checkpoints::VerdictKind::Unordered) {
+            out["status"] = "unsettled";
+        }
+        return jsonToCompactString(out);
+    }
+    case FfiChainHeadStatus_Unsettled:
+        out["status"] = "unsettled";
+        return jsonToCompactString(out);
+    case FfiChainHeadStatus_Present:
+        break;
+    default:
+        return localError(out, method, "internal");
+    }
+
+    nlohmann::json header;
+    chain_checkpoints::Observation observation = observationOf(head.provenance, head.head.header.block_id);
+    if (!blockHeaderViewToJson(head.head, &header) || !reportedStatus(head.head.bedrock_status, &observation.status)) {
+        return localError(out, method, "internal");
+    }
+    observation.present = true;
+    observation.hash = toBytes(head.head.header.hash);
+    std::string error_reply;
+    const auto verdict = observeBlock(observation, started_generation);
+    if (!checkpointVerdict(out, method, verdict, observation, &error_reply)) {
+        return error_reply;
+    }
+    if (verdict.kind == chain_checkpoints::VerdictKind::Unordered) {
+        out["status"] = "unsettled";
+        return jsonToCompactString(out);
+    }
+    out["status"] = "present";
+    out["head"] = header;
+    return jsonToCompactString(out);
+}
+
+std::string LEZCoreModule::get_block_header(const std::string& block_id) {
+    constexpr const char* method = "get_block_header";
+    nlohmann::json out = chainEnvelope("not_found");
+    out["block_id"] = nullptr;
+    out["header"] = nullptr;
+
+    uint64_t id = 0;
+    if (!parseBlockId(block_id, &id)) {
+        return localError(out, method, "invalid_block_id");
+    }
+    out["block_id"] = u64ToString(id);
+    const uint64_t started_generation = chainGeneration();
+
+    FfiBlockHeaderLookup lookup{};
+    const FfiOperationError error = wallet_ffi_get_block_header(walletHandle, id, kChainLookupDeadlineMs, &lookup);
+    if (error != FfiOperationError_Success) {
+        return chainError(out, method, error, lookup.violation);
+    }
+    if (rawEnum(lookup.provenance.block_zone_binding) != FfiZoneBinding_Unbound) {
+        return localError(out, method, "internal");
+    }
+    out["provenance"] = chainProvenanceToJson(lookup.provenance);
+
+    chain_checkpoints::Observation observation = observationOf(lookup.provenance, id);
+    nlohmann::json header;
+    if (lookup.found) {
+        if (!blockHeaderViewToJson(lookup.view, &header) || !reportedStatus(lookup.view.bedrock_status, &observation.status)) {
+            return localError(out, method, "internal");
+        }
+        observation.present = true;
+        observation.hash = toBytes(lookup.view.header.hash);
+    }
+    std::string error_reply;
+    const auto verdict = observeBlock(observation, started_generation);
+    if (!checkpointVerdict(out, method, verdict, observation, &error_reply)) {
+        return error_reply;
+    }
+    if (verdict.kind == chain_checkpoints::VerdictKind::Unordered) {
+        out["status"] = "unsettled";
+        return jsonToCompactString(out);
+    }
+    if (lookup.found) {
+        out["status"] = "found";
+        out["header"] = header;
+    }
+    return jsonToCompactString(out);
+}
+
+std::string LEZCoreModule::get_block(const std::string& block_id) {
+    constexpr const char* method = "get_block";
+    nlohmann::json out = chainEnvelope("not_found");
+    out["block_id"] = nullptr;
+    out["block"] = nullptr;
+
+    uint64_t id = 0;
+    if (!parseBlockId(block_id, &id)) {
+        return localError(out, method, "invalid_block_id");
+    }
+    out["block_id"] = u64ToString(id);
+    const uint64_t started_generation = chainGeneration();
+
+    OwnedBlockLookup lookup;
+    const FfiOperationError error = wallet_ffi_get_block(walletHandle, id, kChainLookupDeadlineMs, &lookup.value);
+    if (error != FfiOperationError_Success) {
+        return chainError(out, method, error, lookup.value.violation);
+    }
+    if (rawEnum(lookup.value.provenance.block_zone_binding) != FfiZoneBinding_Unbound) {
+        return localError(out, method, "internal");
+    }
+    out["provenance"] = chainProvenanceToJson(lookup.value.provenance);
+    if (lookup.value.found != (lookup.value.block != nullptr)) {
+        return localError(out, method, "internal");
+    }
+
+    chain_checkpoints::Observation observation = observationOf(lookup.value.provenance, id);
+    nlohmann::json block;
+    if (lookup.value.found) {
+        const FfiBlock& ffi_block = *lookup.value.block;
+        if (!ffiVerifiedBlockToJson(ffi_block, lookup.value.roles, &block) ||
+            !reportedStatus(ffi_block.bedrock_status, &observation.status)) {
+            return localError(out, method, "internal");
+        }
+        observation.present = true;
+        observation.hash = toBytes(ffi_block.header.hash);
+    }
+    std::string error_reply;
+    const auto verdict = observeBlock(observation, started_generation);
+    if (!checkpointVerdict(out, method, verdict, observation, &error_reply)) {
+        return error_reply;
+    }
+    if (verdict.kind == chain_checkpoints::VerdictKind::Unordered) {
+        out["status"] = "unsettled";
+        return jsonToCompactString(out);
+    }
+    if (lookup.value.found) {
+        out["status"] = "found";
+        out["block"] = block;
+    }
+    return jsonToCompactString(out);
+}
+
+std::string LEZCoreModule::get_transaction_inclusion(const std::string& tx_hash_hex) {
+    constexpr const char* method = "get_transaction_inclusion";
+    nlohmann::json out = chainEnvelope("not_found");
+    out["tx_hash"] = nullptr;
+    out["block"] = nullptr;
+    out["bedrock_status"] = nullptr;
+    out["position"] = nullptr;
+    out["role"] = nullptr;
+    out["outcome"] = nullptr;
+    out["fee_exempt"] = false;
+    out["receipt"] = nullptr;
+
+    FfiBytes32 tx_hash{};
+    if (!parseTxHash(tx_hash_hex, &tx_hash)) {
+        return localError(out, method, "invalid_hash");
+    }
+    out["tx_hash"] = bytes32ToHex(tx_hash);
+    const uint64_t started_generation = chainGeneration();
+
+    FfiTransactionInclusion inclusion{};
+    const FfiOperationError error =
+        wallet_ffi_get_transaction_inclusion(walletHandle, tx_hash, kChainLookupDeadlineMs, &inclusion);
+    if (error != FfiOperationError_Success) {
+        return chainError(out, method, error, inclusion.violation);
+    }
+    if (rawEnum(inclusion.provenance.block_zone_binding) != FfiZoneBinding_Unbound) {
+        return localError(out, method, "internal");
+    }
+    out["provenance"] = chainProvenanceToJson(inclusion.provenance);
+    switch (rawEnum(inclusion.status)) {
+    case FfiInclusionStatus_NotFound:
+        return jsonToCompactString(out);
+    case FfiInclusionStatus_Unsettled:
+        out["status"] = "unsettled";
+        return jsonToCompactString(out);
+    case FfiInclusionStatus_Found:
+        break;
+    default:
+        return localError(out, method, "internal");
+    }
+
+    const char* role = transactionRoleName(inclusion.role);
+    const char* status = bedrockStatusName(inclusion.bedrock_status);
+    chain_checkpoints::Observation observation = observationOf(inclusion.provenance, inclusion.block_id);
+    if (!role || !status || !reportedStatus(inclusion.bedrock_status, &observation.status)) {
+        return localError(out, method, "internal");
+    }
+    const char* outcome = nullptr;
+    switch (rawEnum(inclusion.receipt.status)) {
+    case FfiReceiptStatus_Applied:
+        outcome = "applied";
+        break;
+    case FfiReceiptStatus_Reverted:
+        outcome = "reverted";
+        break;
+    case FfiReceiptStatus_Unknown:
+        outcome = "none";
+        break;
+    default:
+        return localError(out, method, "internal");
+    }
+    observation.present = true;
+    observation.hash = toBytes(inclusion.block_hash);
+    std::string error_reply;
+    const auto verdict = observeBlock(observation, started_generation);
+    if (!checkpointVerdict(out, method, verdict, observation, &error_reply)) {
+        return error_reply;
+    }
+    if (verdict.kind == chain_checkpoints::VerdictKind::Unordered) {
+        out["status"] = "unsettled";
+        return jsonToCompactString(out);
+    }
+    out["status"] = "found";
+    out["block"] = {{"block_id", u64ToString(inclusion.block_id)}, {"hash", bytes32ToHex(inclusion.block_hash)}};
+    out["bedrock_status"] = status;
+    out["position"] = u64ToString(inclusion.position);
+    out["role"] = role;
+    out["outcome"] = outcome;
+    if (rawEnum(inclusion.receipt.status) != FfiReceiptStatus_Unknown) {
+        out["fee_exempt"] = inclusion.receipt.fee_exempt;
+        out["receipt"] = ffiReceiptToJson(inclusion.receipt.receipt);
+    }
+    return jsonToCompactString(out);
 }
 
 // === Wallet Lifecycle ===

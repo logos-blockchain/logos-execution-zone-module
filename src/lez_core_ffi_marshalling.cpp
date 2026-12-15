@@ -251,6 +251,165 @@ namespace marshalling {
         }
     } // namespace
 
+    std::string chargedFeeDecimal(const FfiFeeReceipt& fee) {
+        __uint128_t base = 0;
+        __uint128_t tip = 0;
+        for (int i = 15; i >= 0; --i) {
+            base = (base << 8) | fee.fee_base.data[i];
+            tip = (tip << 8) | fee.tip.data[i];
+        }
+        __uint128_t charged = 0;
+        if (__builtin_add_overflow(base, tip, &charged)) {
+            return {};
+        }
+        uint8_t le[16];
+        for (int i = 0; i < 16; ++i) {
+            le[i] = static_cast<uint8_t>(charged & 0xff);
+            charged >>= 8;
+        }
+        return u128LeToDecimal(le);
+    }
+
+    nlohmann::json ffiReceiptToJson(const FfiTransactionReceipt& receipt) {
+        nlohmann::json obj = receiptToJson(receipt);
+        const std::string charged = chargedFeeDecimal(receipt.fee);
+        obj["charged"] = charged.empty() ? nlohmann::json(nullptr) : nlohmann::json(charged);
+        return obj;
+    }
+
+    const char* bedrockStatusName(const FfiBedrockStatus& status) {
+        switch (rawEnum(status)) {
+        case FfiBedrockStatus_Pending:
+            return "pending";
+        case FfiBedrockStatus_Safe:
+            return "safe";
+        case FfiBedrockStatus_Finalized:
+            return "finalized";
+        }
+        return nullptr;
+    }
+
+    const char* transactionRoleName(const FfiTransactionRole& role) {
+        switch (rawEnum(role)) {
+        case FfiTransactionRole_User:
+            return "user";
+        case FfiTransactionRole_BridgeDeposit:
+            return "bridge_deposit";
+        case FfiTransactionRole_SystemUpgrade:
+            return "system_upgrade";
+        case FfiTransactionRole_Fee:
+            return "fee";
+        case FfiTransactionRole_Clock:
+            return "clock";
+        case FfiTransactionRole_Genesis:
+            return "genesis";
+        }
+        return nullptr;
+    }
+
+    const char* chainViolationName(const FfiChainViolation& violation) {
+        switch (rawEnum(violation)) {
+        case FfiChainViolation_None:
+            return "none";
+        case FfiChainViolation_BlockIdMismatch:
+            return "block_id_mismatch";
+        case FfiChainViolation_HashMismatch:
+            return "hash_mismatch";
+        case FfiChainViolation_TooFewTransactions:
+            return "too_few_transactions";
+        case FfiChainViolation_ReceiptCount:
+            return "receipt_count";
+        case FfiChainViolation_ClockTransaction:
+            return "clock_transaction";
+        case FfiChainViolation_FeeTransaction:
+            return "fee_transaction";
+        case FfiChainViolation_SystemUpgradePlacement:
+            return "system_upgrade_placement";
+        case FfiChainViolation_SystemInjectionReceipt:
+            return "system_injection_receipt";
+        case FfiChainViolation_GenesisShape:
+            return "genesis_shape";
+        case FfiChainViolation_ZoneMismatch:
+            return "zone_mismatch";
+        case FfiChainViolation_TransactionHashMismatch:
+            return "transaction_hash_mismatch";
+        }
+        return "unknown";
+    }
+
+    nlohmann::json chainProvenanceToJson(const FfiChainProvenance& provenance) {
+        nlohmann::json obj;
+        obj["endpoint_kind"] = rawEnum(provenance.endpoint_kind) == FfiEndpointKind_Embedded ? "embedded" : "http";
+        obj["endpoint_id"] = bytesToHex(provenance.endpoint_id.data, 32);
+        obj["endpoint_zone_id"] = bytesToHex(provenance.endpoint_zone_id.data, 32);
+        obj["block_zone_binding"] = "unbound";
+        switch (rawEnum(provenance.endpoint_zone_verification)) {
+        case FfiZoneVerification_Configured:
+            obj["endpoint_zone_verification"] = "configured";
+            break;
+        case FfiZoneVerification_WalletResolved:
+            obj["endpoint_zone_verification"] = "wallet_resolved";
+            break;
+        default:
+            obj["endpoint_zone_verification"] = "unverified";
+            break;
+        }
+        return obj;
+    }
+
+    namespace {
+        bool headerFieldsToJson(const FfiBlockHeader& header, const FfiBedrockStatus& status, nlohmann::json* out) {
+            const char* status_name = bedrockStatusName(status);
+            if (!status_name) {
+                return false;
+            }
+            (*out)["block_id"] = u64ToString(header.block_id);
+            (*out)["hash"] = bytesToHex(header.hash.data, 32);
+            (*out)["prev_block_hash"] = bytesToHex(header.prev_block_hash.data, 32);
+            (*out)["timestamp"] = u64ToString(header.timestamp);
+            (*out)["bedrock_status"] = status_name;
+            return true;
+        }
+    } // namespace
+
+    bool blockHeaderViewToJson(const FfiBlockHeaderView& view, nlohmann::json* out) {
+        nlohmann::json obj;
+        if (!headerFieldsToJson(view.header, view.bedrock_status, &obj)) {
+            return false;
+        }
+        obj["transaction_count"] = u64ToString(view.transaction_count);
+        obj["receipt_count"] = u64ToString(view.receipt_count);
+        *out = obj;
+        return true;
+    }
+
+    bool ffiVerifiedBlockToJson(const FfiBlock& block, const FfiVec_FfiTransactionRole& roles, nlohmann::json* out) {
+        if (roles.len != block.body.len || block.body.len < 2 || block.receipts.len != block.body.len - 2) {
+            return false;
+        }
+        nlohmann::json obj;
+        if (!headerFieldsToJson(block.header, block.bedrock_status, &obj)) {
+            return false;
+        }
+        obj["transaction_count"] = u64ToString(block.body.len);
+        obj["receipt_count"] = u64ToString(block.receipts.len);
+        nlohmann::json transactions = nlohmann::json::array();
+        for (uintptr_t i = 0; i < block.body.len; ++i) {
+            const char* role = transactionRoleName(roles.entries[i]);
+            if (!role) {
+                return false;
+            }
+            nlohmann::json tx = ffiTransactionToJson(block.body.entries[i]);
+            tx["position"] = u64ToString(i);
+            tx["role"] = role;
+            tx["receipt"] = i < block.receipts.len ? ffiReceiptToJson(block.receipts.entries[i]) : nlohmann::json(nullptr);
+            transactions.push_back(tx);
+        }
+        obj["transactions"] = transactions;
+        *out = obj;
+        return true;
+    }
+
     nlohmann::json ffiTransactionToJson(const FfiTransaction& tx) {
         nlohmann::json obj;
 

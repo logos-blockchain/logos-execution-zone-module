@@ -4,6 +4,7 @@
 #include <logos_test.h>
 #include "lez_core_module.h"
 #include "mocks/mock_core_ffi_capture.h"
+#include "lez_core_ffi_marshalling.h"
 
 #include <algorithm>
 #include <unistd.h>
@@ -1026,4 +1027,759 @@ LOGOS_TEST(get_sequencer_addr_returns_string) {
     LEZCoreModule module;
 
     LOGOS_ASSERT_EQ(module.get_sequencer_addr(), std::string("10.0.0.1:9000"));
+}
+
+// ============================================================================
+// Remote transaction and receipt lookups
+// ============================================================================
+
+namespace {
+
+const std::string TX_HASH = std::string(62, 'a') + "0f";
+
+FfiU128 u128Le(__uint128_t value) {
+    FfiU128 out{};
+    for (int i = 0; i < 16; ++i) {
+        out.data[i] = static_cast<uint8_t>(value & 0xff);
+        value >>= 8;
+    }
+    return out;
+}
+
+constexpr __uint128_t U128_MAX = ~static_cast<__uint128_t>(0);
+
+void setNextReceipt(FfiReceiptStatus status, bool fee_exempt, __uint128_t fee_base, __uint128_t tip, __uint128_t refund) {
+    FfiTransactionReceiptLookup lookup{};
+    lookup.status = status;
+    lookup.fee_exempt = fee_exempt;
+    lookup.receipt.success = status == FfiReceiptStatus_Applied;
+    lookup.receipt.fee.gas_exec = 0xFFFFFFFFFFFFFFFFull;
+    lookup.receipt.fee.gas_stor = 7;
+    lookup.receipt.fee.fee_base = u128Le(fee_base);
+    lookup.receipt.fee.tip = u128Le(tip);
+    lookup.receipt.fee.refund = u128Le(refund);
+    MockWalletFfiCapture::nextReceiptLookup = lookup;
+}
+
+void resetLookupMocks() {
+    MockWalletFfiCapture::nextReceiptLookup = FfiTransactionReceiptLookup{};
+    MockWalletFfiCapture::nextTransactionFound = false;
+    MockWalletFfiCapture::nextTransactionBlockId = 0;
+    MockWalletFfiCapture::liveLookupTransactions = 0;
+}
+
+void assertEnvelope(const nlohmann::json& j) {
+    LOGOS_ASSERT_EQ(j["reported_by"].get<std::string>(), std::string("sequencer"));
+    LOGOS_ASSERT_EQ(j["finality"].get<std::string>(), std::string("unproven"));
+}
+
+} // namespace
+
+LOGOS_TEST(lookups_refuse_malformed_hashes_without_calling_the_wallet) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetLookupMocks();
+    LEZCoreModule module;
+    for (const std::string& bad : {std::string(), std::string(63, 'a'), std::string(65, 'a'),
+                                   std::string(63, 'a') + "g", "0x" + std::string(64, 'a'),
+                                   " " + std::string(64, 'a'), std::string(64, 'a') + "\n",
+                                   std::string(62, 'a') + std::string("\0b", 2)}) {
+        const auto receipt = parseObject(module.get_transaction_receipt(bad));
+        LOGOS_ASSERT_EQ(receipt["status"].get<std::string>(), std::string("error"));
+        LOGOS_ASSERT_EQ(receipt["error"]["kind"].get<std::string>(), std::string("invalid_hash"));
+        LOGOS_ASSERT_TRUE(receipt["tx_hash"].is_null());
+        LOGOS_ASSERT_TRUE(receipt["receipt"].is_null());
+        assertEnvelope(receipt);
+
+        const auto tx = parseObject(module.get_transaction_by_hash(bad));
+        LOGOS_ASSERT_EQ(tx["status"].get<std::string>(), std::string("error"));
+        LOGOS_ASSERT_EQ(tx["error"]["kind"].get<std::string>(), std::string("invalid_hash"));
+        LOGOS_ASSERT_TRUE(tx["transaction"].is_null());
+    }
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_get_transaction_receipt"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_get_transaction"));
+}
+
+LOGOS_TEST(receipt_lookup_normalises_the_hash_it_passes_on) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetLookupMocks();
+    LEZCoreModule module;
+    const std::string upper = std::string(62, 'A') + "0F";
+    const auto j = parseObject(module.get_transaction_receipt(upper));
+    LOGOS_ASSERT_EQ(j["tx_hash"].get<std::string>(), TX_HASH);
+    LOGOS_ASSERT_EQ(static_cast<int>(MockWalletFfiCapture::lastLookupHash[0]), 0xaa);
+    LOGOS_ASSERT_EQ(static_cast<int>(MockWalletFfiCapture::lastLookupHash[31]), 0x0f);
+}
+
+LOGOS_TEST(applied_receipt_keeps_exact_u128_fees_and_charged_sum) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetLookupMocks();
+    const __uint128_t base = static_cast<__uint128_t>(0xFFFFFFFFFFFFFFFFull) + 1; // 2^64
+    setNextReceipt(FfiReceiptStatus_Applied, false, base, 5, 3);
+    LEZCoreModule module;
+    const auto j = parseObject(module.get_transaction_receipt(TX_HASH));
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("applied"));
+    LOGOS_ASSERT_FALSE(j["fee_exempt"].get<bool>());
+    LOGOS_ASSERT_TRUE(j["error"].is_null());
+    assertEnvelope(j);
+    const auto& r = j["receipt"];
+    LOGOS_ASSERT_TRUE(r["success"].get<bool>());
+    LOGOS_ASSERT_EQ(r["gas_exec"].get<std::string>(), std::string("18446744073709551615"));
+    LOGOS_ASSERT_EQ(r["gas_stor"].get<std::string>(), std::string("7"));
+    LOGOS_ASSERT_EQ(r["fee_base"].get<std::string>(), std::string("18446744073709551616"));
+    LOGOS_ASSERT_EQ(r["tip"].get<std::string>(), std::string("5"));
+    LOGOS_ASSERT_EQ(r["refund"].get<std::string>(), std::string("3"));
+    LOGOS_ASSERT_EQ(r["charged"].get<std::string>(), std::string("18446744073709551621"));
+}
+
+LOGOS_TEST(receipt_fees_at_u128_max_stay_exact_and_overflowing_charged_is_null) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetLookupMocks();
+    setNextReceipt(FfiReceiptStatus_Applied, false, U128_MAX, 1, U128_MAX);
+    LEZCoreModule module;
+    const auto r = parseObject(module.get_transaction_receipt(TX_HASH))["receipt"];
+    LOGOS_ASSERT_EQ(r["fee_base"].get<std::string>(), std::string("340282366920938463463374607431768211455"));
+    LOGOS_ASSERT_EQ(r["refund"].get<std::string>(), std::string("340282366920938463463374607431768211455"));
+    LOGOS_ASSERT_TRUE(r["charged"].is_null());
+
+    setNextReceipt(FfiReceiptStatus_Applied, false, U128_MAX - 1, 1, 0);
+    const auto max = parseObject(module.get_transaction_receipt(TX_HASH))["receipt"];
+    LOGOS_ASSERT_EQ(max["charged"].get<std::string>(), std::string("340282366920938463463374607431768211455"));
+}
+
+LOGOS_TEST(reverted_receipt_still_reports_its_charged_fee) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetLookupMocks();
+    setNextReceipt(FfiReceiptStatus_Reverted, false, 1000, 25, 0);
+    LEZCoreModule module;
+    const auto j = parseObject(module.get_transaction_receipt(TX_HASH));
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("reverted"));
+    LOGOS_ASSERT_FALSE(j["receipt"]["success"].get<bool>());
+    LOGOS_ASSERT_EQ(j["receipt"]["charged"].get<std::string>(), std::string("1025"));
+}
+
+LOGOS_TEST(exempt_receipt_is_flagged) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetLookupMocks();
+    setNextReceipt(FfiReceiptStatus_Applied, true, 0, 0, 0);
+    MockWalletFfiCapture::nextReceiptLookup.receipt.fee.gas_exec = 0;
+    MockWalletFfiCapture::nextReceiptLookup.receipt.fee.gas_stor = 0;
+    LEZCoreModule module;
+    const auto j = parseObject(module.get_transaction_receipt(TX_HASH));
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("applied"));
+    LOGOS_ASSERT_TRUE(j["fee_exempt"].get<bool>());
+    LOGOS_ASSERT_EQ(j["receipt"]["charged"].get<std::string>(), std::string("0"));
+}
+
+LOGOS_TEST(unknown_receipt_has_no_receipt_and_is_not_an_error) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetLookupMocks();
+    // Even if the FFI left a stale exempt flag, an unknown receipt reports none.
+    setNextReceipt(FfiReceiptStatus_Unknown, true, 9, 9, 9);
+    LEZCoreModule module;
+    const auto j = parseObject(module.get_transaction_receipt(TX_HASH));
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("unknown"));
+    LOGOS_ASSERT_FALSE(j["fee_exempt"].get<bool>());
+    LOGOS_ASSERT_TRUE(j["receipt"].is_null());
+    LOGOS_ASSERT_TRUE(j["error"].is_null());
+    assertEnvelope(j);
+}
+
+LOGOS_TEST(an_out_of_range_receipt_status_is_an_internal_error) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetLookupMocks();
+    setNextReceipt(static_cast<FfiReceiptStatus>(7), false, 1, 1, 1);
+    LEZCoreModule module;
+    const auto j = parseObject(module.get_transaction_receipt(TX_HASH));
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("error"));
+    LOGOS_ASSERT_EQ(j["error"]["kind"].get<std::string>(), std::string("internal"));
+    LOGOS_ASSERT_TRUE(j["receipt"].is_null());
+}
+
+LOGOS_TEST(lookup_failures_are_classified_and_never_read_as_absent) {
+    auto t = LogosTestContext("logos_execution_zone");
+    struct Case { FfiOperationError code; const char* kind; };
+    const Case cases[] = {
+        {FfiOperationError_NetworkError, "transport"},
+        {FfiOperationError_SerializationError, "decode"},
+        {FfiOperationError_QueryError, "query"},
+        {FfiOperationError_NullPointer, "wallet_unavailable"},
+        {FfiOperationError_InternalError, "internal"},
+    };
+    for (const Case& c : cases) {
+        resetLookupMocks();
+        setNextReceipt(FfiReceiptStatus_Applied, false, 1, 1, 1);
+        MockWalletFfiCapture::nextTransactionFound = true;
+        t.mockCFunction("wallet_ffi_get_transaction_receipt").returns(static_cast<int>(c.code));
+        t.mockCFunction("wallet_ffi_get_transaction").returns(static_cast<int>(c.code));
+        LEZCoreModule module;
+
+        const auto receipt = parseObject(module.get_transaction_receipt(TX_HASH));
+        LOGOS_ASSERT_EQ(receipt["status"].get<std::string>(), std::string("error"));
+        LOGOS_ASSERT_EQ(receipt["error"]["kind"].get<std::string>(), std::string(c.kind));
+        LOGOS_ASSERT_EQ(receipt["error"]["ffi_error"].get<int>(), static_cast<int>(c.code));
+        LOGOS_ASSERT_EQ(receipt["error"]["message"].get<std::string>(),
+                        "get_transaction_receipt: wallet FFI error " + std::to_string(static_cast<int>(c.code)));
+        LOGOS_ASSERT_TRUE(receipt["receipt"].is_null());
+        LOGOS_ASSERT_EQ(receipt["tx_hash"].get<std::string>(), TX_HASH);
+
+        const auto tx = parseObject(module.get_transaction_by_hash(TX_HASH));
+        LOGOS_ASSERT_EQ(tx["status"].get<std::string>(), std::string("error"));
+        LOGOS_ASSERT_EQ(tx["error"]["kind"].get<std::string>(), std::string(c.kind));
+        LOGOS_ASSERT_TRUE(tx["transaction"].is_null());
+        LOGOS_ASSERT_TRUE(tx["block_id"].is_null());
+        LOGOS_ASSERT_EQ(MockWalletFfiCapture::liveLookupTransactions, 0);
+    }
+}
+
+LOGOS_TEST(found_transaction_is_rendered_with_its_block_and_released) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetLookupMocks();
+    MockWalletFfiCapture::nextTransactionFound = true;
+    MockWalletFfiCapture::nextTransactionBlockId = 0xFFFFFFFFFFFFFFFFull;
+    LEZCoreModule module;
+    const auto j = parseObject(module.get_transaction_by_hash(TX_HASH));
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("found"));
+    LOGOS_ASSERT_EQ(j["block_id"].get<std::string>(), std::string("18446744073709551615"));
+    LOGOS_ASSERT_EQ(j["transaction"]["type"].get<std::string>(), std::string("Public"));
+    LOGOS_ASSERT_EQ(j["transaction"]["hash"].get<std::string>(), TX_HASH);
+    LOGOS_ASSERT_TRUE(j["error"].is_null());
+    assertEnvelope(j);
+    LOGOS_ASSERT_EQ(t.cFunctionCallCount("wallet_ffi_free_transaction_lookup"), 1);
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::liveLookupTransactions, 0);
+}
+
+LOGOS_TEST(unknown_transaction_is_not_found_and_still_released) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetLookupMocks();
+    LEZCoreModule module;
+    const auto j = parseObject(module.get_transaction_by_hash(TX_HASH));
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("not_found"));
+    LOGOS_ASSERT_TRUE(j["transaction"].is_null());
+    LOGOS_ASSERT_TRUE(j["block_id"].is_null());
+    LOGOS_ASSERT_TRUE(j["error"].is_null());
+    LOGOS_ASSERT_EQ(t.cFunctionCallCount("wallet_ffi_free_transaction_lookup"), 1);
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::liveLookupTransactions, 0);
+}
+
+LOGOS_TEST(repeated_lookups_do_not_leak) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetLookupMocks();
+    MockWalletFfiCapture::nextTransactionFound = true;
+    LEZCoreModule module;
+    for (int i = 0; i < 50; ++i) {
+        module.get_transaction_by_hash(TX_HASH);
+    }
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::liveLookupTransactions, 0);
+    LOGOS_ASSERT_EQ(t.cFunctionCallCount("wallet_ffi_free_transaction_lookup"), 50);
+}
+
+LOGOS_TEST(lookups_leave_polling_untouched) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetLookupMocks();
+    LEZCoreModule module;
+    module.get_transaction_receipt(TX_HASH);
+    module.get_transaction_by_hash(TX_HASH);
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_poll_transaction_status"));
+    LOGOS_ASSERT_TRUE(module.poll_transaction_status(TX_HASH));
+    LOGOS_ASSERT_TRUE(t.cFunctionCalled("wallet_ffi_poll_transaction_status"));
+}
+
+// ============================================================================
+// T32-U2 remote block and chain-head discovery
+// ============================================================================
+
+namespace {
+
+FfiChainProvenance provenanceOf(uint8_t zone, uint8_t endpoint, FfiZoneVerification verification = FfiZoneVerification_Configured) {
+    FfiChainProvenance provenance{};
+    provenance.endpoint_kind = FfiEndpointKind_Http;
+    std::memset(provenance.endpoint_id.data, endpoint, 32);
+    std::memset(provenance.endpoint_zone_id.data, zone, 32);
+    provenance.endpoint_zone_verification = verification;
+    provenance.block_zone_binding = FfiZoneBinding_Unbound;
+    return provenance;
+}
+
+
+void assertUnboundCheckpoint(const nlohmann::json& j) {
+    LOGOS_ASSERT_EQ(j["provenance"]["block_zone_binding"].get<std::string>(),
+                    std::string("unbound"));
+    LOGOS_ASSERT_EQ(j["checkpoint"]["verdict"].get<std::string>(),
+                    std::string("unverified_zone"));
+    LOGOS_ASSERT_TRUE(j["checkpoint"]["finalized_watermark"].is_null());
+    LOGOS_ASSERT_TRUE(j["error"].is_null());
+}
+
+FfiBlockHeaderView viewOf(uint64_t id, uint8_t hash, FfiBedrockStatus status) {
+    FfiBlockHeaderView view{};
+    view.header.block_id = id;
+    std::memset(view.header.hash.data, hash, 32);
+    std::memset(view.header.prev_block_hash.data, 0x11, 32);
+    view.header.timestamp = 1797290000123ull;
+    view.bedrock_status = status;
+    view.transaction_count = 5;
+    view.receipt_count = 3;
+    return view;
+}
+
+void resetChainMocks() {
+    MockWalletFfiCapture::concurrentHeaderReplies.store(false);
+    MockWalletFfiCapture::firstHeaderEntered.store(false);
+    MockWalletFfiCapture::releaseFirstHeader.store(false);
+    MockWalletFfiCapture::concurrentHeaderCalls.store(0);
+    MockWalletFfiCapture::nextChainHead = FfiChainHead{};
+    MockWalletFfiCapture::nextHeaderLookup = FfiBlockHeaderLookup{};
+    MockWalletFfiCapture::nextBlockFound = false;
+    MockWalletFfiCapture::nextBlock = MockWalletFfiCapture::MockBlockSpec{};
+    MockWalletFfiCapture::nextProvenance = provenanceOf(0x5a, 0xa1);
+    MockWalletFfiCapture::nextInclusion = FfiTransactionInclusion{};
+    MockWalletFfiCapture::nextViolation = FfiChainViolation_None;
+    MockWalletFfiCapture::liveBlockLookups = 0;
+    MockWalletFfiCapture::lastChainDeadlineMs = 0;
+}
+
+void setHeader(uint64_t id, uint8_t hash, FfiBedrockStatus status, uint8_t endpoint = 0xa1, uint8_t zone = 0x5a,
+               FfiZoneVerification verification = FfiZoneVerification_Configured) {
+    FfiBlockHeaderLookup lookup{};
+    lookup.found = true;
+    lookup.view = viewOf(id, hash, status);
+    lookup.provenance = provenanceOf(zone, endpoint, verification);
+    MockWalletFfiCapture::nextHeaderLookup = lookup;
+}
+
+std::string hex32(uint8_t byte) {
+    static const char digits[] = "0123456789abcdef";
+    std::string one{digits[byte >> 4], digits[byte & 0x0f]};
+    std::string out;
+    for (int i = 0; i < 32; ++i)
+        out += one;
+    return out;
+}
+
+void assertChainEnvelope(const nlohmann::json& j) {
+    LOGOS_ASSERT_EQ(j["reported_by"].get<std::string>(), std::string("sequencer"));
+    LOGOS_ASSERT_EQ(j["finality"].get<std::string>(), std::string("unproven"));
+    LOGOS_ASSERT_EQ(j["finality_source"].get<std::string>(), std::string("sequencer_reported"));
+    LOGOS_ASSERT_FALSE(j.contains("proven"));
+}
+
+} // namespace
+
+LOGOS_TEST(u2_chain_head_present_is_rendered_exactly_with_provenance) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetChainMocks();
+    FfiChainHead head{};
+    head.status = FfiChainHeadStatus_Present;
+    head.head = viewOf(UINT64_MAX, 0x33, FfiBedrockStatus_Pending);
+    head.provenance = provenanceOf(0x5a, 0xa1);
+    MockWalletFfiCapture::nextChainHead = head;
+    LEZCoreModule module;
+    const auto j = parseObject(module.get_chain_head());
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("present"));
+    assertChainEnvelope(j);
+    LOGOS_ASSERT_EQ(j["head"]["block_id"].get<std::string>(), std::string("18446744073709551615"));
+    LOGOS_ASSERT_EQ(j["head"]["hash"].get<std::string>(), hex32(0x33));
+    LOGOS_ASSERT_EQ(j["head"]["prev_block_hash"].get<std::string>(), hex32(0x11));
+    LOGOS_ASSERT_EQ(j["head"]["timestamp"].get<std::string>(), std::string("1797290000123"));
+    LOGOS_ASSERT_EQ(j["head"]["bedrock_status"].get<std::string>(), std::string("pending"));
+    LOGOS_ASSERT_EQ(j["head"]["transaction_count"].get<std::string>(), std::string("5"));
+    LOGOS_ASSERT_EQ(j["head"]["receipt_count"].get<std::string>(), std::string("3"));
+    LOGOS_ASSERT_EQ(j["provenance"]["endpoint_zone_id"].get<std::string>(), hex32(0x5a));
+    LOGOS_ASSERT_EQ(j["provenance"]["endpoint_id"].get<std::string>(), hex32(0xa1));
+    LOGOS_ASSERT_EQ(j["provenance"]["endpoint_zone_verification"].get<std::string>(), std::string("configured"));
+    LOGOS_ASSERT_EQ(j["provenance"]["endpoint_kind"].get<std::string>(), std::string("http"));
+    assertUnboundCheckpoint(j);
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::lastChainDeadlineMs, static_cast<uint64_t>(30000));
+}
+
+LOGOS_TEST(u2_chain_head_empty_and_unsettled_are_not_errors) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetChainMocks();
+    FfiChainHead head{};
+    head.status = FfiChainHeadStatus_Empty;
+    head.provenance = provenanceOf(0x5a, 0xa1);
+    MockWalletFfiCapture::nextChainHead = head;
+    LEZCoreModule module;
+    auto j = parseObject(module.get_chain_head());
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("empty"));
+    LOGOS_ASSERT_TRUE(j["head"].is_null());
+    LOGOS_ASSERT_TRUE(j["error"].is_null());
+
+    head.status = FfiChainHeadStatus_Unsettled;
+    MockWalletFfiCapture::nextChainHead = head;
+    j = parseObject(module.get_chain_head());
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("unsettled"));
+    LOGOS_ASSERT_TRUE(j["error"].is_null());
+    LOGOS_ASSERT_TRUE(j["head"].is_null());
+}
+
+LOGOS_TEST(u2_failures_are_classified_with_their_violation) {
+    auto t = LogosTestContext("logos_execution_zone");
+    struct Case { FfiOperationError code; const char* kind; };
+    const Case cases[] = {
+        {FfiOperationError_NetworkError, "transport"},
+        {FfiOperationError_SerializationError, "decode"},
+        {FfiOperationError_QueryError, "query"},
+        {FfiOperationError_SequencerNotReady, "not_ready"},
+        {FfiOperationError_InconsistentResponse, "inconsistent"},
+        {FfiOperationError_InvalidArgument, "invalid_argument"},
+        {FfiOperationError_NullPointer, "wallet_unavailable"},
+        {FfiOperationError_InternalError, "internal"},
+    };
+    LOGOS_ASSERT_EQ(static_cast<int>(FfiOperationError_SequencerNotReady), 29);
+    LOGOS_ASSERT_EQ(static_cast<int>(FfiOperationError_InconsistentResponse), 30);
+    for (const Case& c : cases) {
+        resetChainMocks();
+        MockWalletFfiCapture::nextViolation = FfiChainViolation_SystemUpgradePlacement;
+        MockWalletFfiCapture::nextBlockFound = true;
+        MockWalletFfiCapture::nextBlock.roles = {FfiTransactionRole_Fee, FfiTransactionRole_Clock};
+        for (const char* fn : {"wallet_ffi_get_chain_head", "wallet_ffi_get_block_header", "wallet_ffi_get_block",
+                               "wallet_ffi_get_transaction_inclusion"}) {
+            t.mockCFunction(fn).returns(static_cast<int>(c.code));
+        }
+        LEZCoreModule module;
+        for (const std::string& reply : {module.get_chain_head(), module.get_block_header("3"), module.get_block("3"),
+                                         module.get_transaction_inclusion(TX_HASH)}) {
+            const auto j = parseObject(reply);
+            LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("error"));
+            LOGOS_ASSERT_EQ(j["error"]["kind"].get<std::string>(), std::string(c.kind));
+            LOGOS_ASSERT_EQ(j["error"]["ffi_error"].get<int>(), static_cast<int>(c.code));
+            if (c.code == FfiOperationError_InconsistentResponse) {
+                LOGOS_ASSERT_EQ(j["error"]["violation"].get<std::string>(), std::string("system_upgrade_placement"));
+            } else {
+                LOGOS_ASSERT_TRUE(j["error"]["violation"].is_null());
+            }
+            assertChainEnvelope(j);
+        }
+        LOGOS_ASSERT_EQ(MockWalletFfiCapture::liveBlockLookups, 0);
+    }
+}
+
+LOGOS_TEST(u2_t32_2_wrappers_report_the_new_classes) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetLookupMocks();
+    t.mockCFunction("wallet_ffi_get_transaction").returns(static_cast<int>(FfiOperationError_InconsistentResponse));
+    t.mockCFunction("wallet_ffi_get_transaction_receipt").returns(static_cast<int>(FfiOperationError_SequencerNotReady));
+    LEZCoreModule module;
+    LOGOS_ASSERT_EQ(parseObject(module.get_transaction_by_hash(TX_HASH))["error"]["kind"].get<std::string>(),
+                    std::string("inconsistent"));
+    LOGOS_ASSERT_EQ(parseObject(module.get_transaction_receipt(TX_HASH))["error"]["kind"].get<std::string>(),
+                    std::string("not_ready"));
+}
+
+LOGOS_TEST(u2_block_ids_are_strict_decimal_u64) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetChainMocks();
+    LEZCoreModule module;
+    for (const std::string& bad : {std::string(), std::string(" 5"), std::string("5 "), std::string("+5"), std::string("-1"),
+                                   std::string("05"), std::string("1e3"), std::string("0x10"), std::string("18446744073709551616"),
+                                   std::string("99999999999999999999"), std::string("5\0", 2)}) {
+        for (const std::string& reply : {module.get_block_header(bad), module.get_block(bad)}) {
+            const auto j = parseObject(reply);
+            LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("error"));
+            LOGOS_ASSERT_EQ(j["error"]["kind"].get<std::string>(), std::string("invalid_block_id"));
+            LOGOS_ASSERT_TRUE(j["block_id"].is_null());
+        }
+    }
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_get_block_header"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_get_block"));
+
+    const auto zero = parseObject(module.get_block_header("0"));
+    LOGOS_ASSERT_EQ(zero["status"].get<std::string>(), std::string("not_found"));
+    LOGOS_ASSERT_EQ(zero["block_id"].get<std::string>(), std::string("0"));
+    const auto max = parseObject(module.get_block_header("18446744073709551615"));
+    LOGOS_ASSERT_EQ(max["block_id"].get<std::string>(), std::string("18446744073709551615"));
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::lastChainBlockId, UINT64_MAX);
+}
+
+LOGOS_TEST(u2_block_header_found_and_not_found) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetChainMocks();
+    setHeader(812, 0x44, FfiBedrockStatus_Safe);
+    LEZCoreModule module;
+    auto j = parseObject(module.get_block_header("812"));
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("found"));
+    LOGOS_ASSERT_EQ(j["header"]["bedrock_status"].get<std::string>(), std::string("safe"));
+    LOGOS_ASSERT_EQ(j["header"]["hash"].get<std::string>(), hex32(0x44));
+    assertUnboundCheckpoint(j);
+    assertChainEnvelope(j);
+
+    FfiBlockHeaderLookup absent{};
+    absent.provenance = provenanceOf(0x5a, 0xa1);
+    MockWalletFfiCapture::nextHeaderLookup = absent;
+    j = parseObject(module.get_block_header("813"));
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("not_found"));
+    LOGOS_ASSERT_TRUE(j["header"].is_null());
+}
+
+LOGOS_TEST(u2_unknown_enum_values_are_internal_errors_not_coerced) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetChainMocks();
+    setHeader(5, 0x44, static_cast<FfiBedrockStatus>(7));
+    LEZCoreModule module;
+    auto j = parseObject(module.get_block_header("5"));
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("error"));
+    LOGOS_ASSERT_EQ(j["error"]["kind"].get<std::string>(), std::string("internal"));
+    LOGOS_ASSERT_TRUE(j["header"].is_null());
+
+    MockWalletFfiCapture::nextBlockFound = true;
+    MockWalletFfiCapture::nextBlock.block_id = 5;
+    MockWalletFfiCapture::nextBlock.roles = {static_cast<FfiTransactionRole>(9), FfiTransactionRole_Fee, FfiTransactionRole_Clock};
+    MockWalletFfiCapture::nextBlock.receipts.resize(1);
+    j = parseObject(module.get_block("5"));
+    LOGOS_ASSERT_EQ(j["error"]["kind"].get<std::string>(), std::string("internal"));
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::liveBlockLookups, 0);
+}
+
+LOGOS_TEST(u2_block_renders_roles_positions_and_receipts_and_is_released) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetChainMocks();
+    MockWalletFfiCapture::nextBlockFound = true;
+    auto& spec = MockWalletFfiCapture::nextBlock;
+    spec.block_id = 9;
+    spec.hash_byte = 0x77;
+    spec.status = FfiBedrockStatus_Finalized;
+    spec.roles = {FfiTransactionRole_User, FfiTransactionRole_BridgeDeposit, FfiTransactionRole_SystemUpgrade,
+                  FfiTransactionRole_Fee, FfiTransactionRole_Clock};
+    spec.receipts.resize(3);
+    spec.receipts[0].success = false;
+    const __uint128_t fee = static_cast<__uint128_t>(UINT64_MAX) * 3;
+    for (int i = 0; i < 16; ++i)
+        spec.receipts[0].fee.fee_base.data[i] = static_cast<uint8_t>(fee >> (8 * i));
+    spec.receipts[1].success = true;
+    spec.receipts[2].success = true;
+    LEZCoreModule module;
+    const auto j = parseObject(module.get_block("9"));
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("found"));
+    const auto& block = j["block"];
+    LOGOS_ASSERT_EQ(block["bedrock_status"].get<std::string>(), std::string("finalized"));
+    LOGOS_ASSERT_EQ(block["transaction_count"].get<std::string>(), std::string("5"));
+    LOGOS_ASSERT_EQ(block["transactions"].size(), static_cast<size_t>(5));
+    const char* roles[] = {"user", "bridge_deposit", "system_upgrade", "fee", "clock"};
+    for (size_t i = 0; i < 5; ++i) {
+        LOGOS_ASSERT_EQ(block["transactions"][i]["position"].get<std::string>(), std::to_string(i));
+        LOGOS_ASSERT_EQ(block["transactions"][i]["role"].get<std::string>(), std::string(roles[i]));
+        LOGOS_ASSERT_EQ(block["transactions"][i]["receipt"].is_null(), i >= 3);
+    }
+    LOGOS_ASSERT_EQ(block["transactions"][0]["receipt"]["fee_base"].get<std::string>(),
+                    std::string("55340232221128654845"));
+    LOGOS_ASSERT_FALSE(block["transactions"][0]["receipt"]["success"].get<bool>());
+    assertUnboundCheckpoint(j);
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::liveBlockLookups, 0);
+    LOGOS_ASSERT_EQ(t.cFunctionCallCount("wallet_ffi_free_block_lookup"), 1);
+}
+
+LOGOS_TEST(u2_misaligned_block_results_are_internal_errors_and_still_released) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetChainMocks();
+    MockWalletFfiCapture::nextBlockFound = true;
+    MockWalletFfiCapture::nextBlock.block_id = 9;
+    MockWalletFfiCapture::nextBlock.roles = {FfiTransactionRole_User, FfiTransactionRole_Fee, FfiTransactionRole_Clock};
+    MockWalletFfiCapture::nextBlock.receipts.resize(2);
+    LEZCoreModule module;
+    const auto j = parseObject(module.get_block("9"));
+    LOGOS_ASSERT_EQ(j["error"]["kind"].get<std::string>(), std::string("internal"));
+    LOGOS_ASSERT_TRUE(j["block"].is_null());
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::liveBlockLookups, 0);
+}
+
+LOGOS_TEST(u2_not_found_and_error_block_results_are_released) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetChainMocks();
+    LEZCoreModule module;
+    const auto j = parseObject(module.get_block("4"));
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("not_found"));
+    LOGOS_ASSERT_EQ(t.cFunctionCallCount("wallet_ffi_free_block_lookup"), 1);
+    t.mockCFunction("wallet_ffi_get_block").returns(static_cast<int>(FfiOperationError_NetworkError));
+    module.get_block("4");
+    LOGOS_ASSERT_EQ(t.cFunctionCallCount("wallet_ffi_free_block_lookup"), 2);
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::liveBlockLookups, 0);
+}
+
+LOGOS_TEST(u2_owned_block_results_are_released_when_an_exception_unwinds) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetChainMocks();
+    MockWalletFfiCapture::nextBlock.roles = {FfiTransactionRole_Fee, FfiTransactionRole_Clock};
+    bool caught = false;
+    try {
+        marshalling::FfiOwned<FfiBlockLookup, wallet_ffi_free_block_lookup> owned;
+        MockWalletFfiCapture::fillMockBlockLookup(&owned.value);
+        LOGOS_ASSERT_EQ(MockWalletFfiCapture::liveBlockLookups, 1);
+        nlohmann::json bad = nlohmann::json::parse("{}");
+        (void)bad.at("missing");  // throws nlohmann::json::out_of_range
+    } catch (const nlohmann::json::exception&) {
+        caught = true;
+    }
+    LOGOS_ASSERT_TRUE(caught);
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::liveBlockLookups, 0);
+}
+
+LOGOS_TEST(u2_repeated_block_lookups_do_not_leak) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetChainMocks();
+    MockWalletFfiCapture::nextBlockFound = true;
+    MockWalletFfiCapture::nextBlock.block_id = 3;
+    MockWalletFfiCapture::nextBlock.roles = {FfiTransactionRole_User, FfiTransactionRole_Fee, FfiTransactionRole_Clock};
+    MockWalletFfiCapture::nextBlock.receipts.resize(1);
+    LEZCoreModule module;
+    for (int i = 0; i < 50; ++i) {
+        module.get_block("3");
+    }
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::liveBlockLookups, 0);
+    LOGOS_ASSERT_EQ(t.cFunctionCallCount("wallet_ffi_free_block_lookup"), 50);
+}
+
+LOGOS_TEST(u2_inclusion_found_unsettled_and_not_found) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetChainMocks();
+    FfiTransactionInclusion inclusion{};
+    inclusion.status = FfiInclusionStatus_Found;
+    inclusion.block_id = 12;
+    std::memset(inclusion.block_hash.data, 0x12, 32);
+    inclusion.bedrock_status = FfiBedrockStatus_Pending;
+    inclusion.position = 1;
+    inclusion.role = FfiTransactionRole_User;
+    inclusion.receipt.status = FfiReceiptStatus_Reverted;
+    inclusion.receipt.receipt.fee.tip.data[0] = 9;
+    inclusion.provenance = provenanceOf(0x5a, 0xa1);
+    MockWalletFfiCapture::nextInclusion = inclusion;
+    LEZCoreModule module;
+    auto j = parseObject(module.get_transaction_inclusion(TX_HASH));
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("found"));
+    LOGOS_ASSERT_EQ(j["block"]["block_id"].get<std::string>(), std::string("12"));
+    LOGOS_ASSERT_EQ(j["block"]["hash"].get<std::string>(), hex32(0x12));
+    LOGOS_ASSERT_EQ(j["position"].get<std::string>(), std::string("1"));
+    LOGOS_ASSERT_EQ(j["role"].get<std::string>(), std::string("user"));
+    LOGOS_ASSERT_EQ(j["outcome"].get<std::string>(), std::string("reverted"));
+    LOGOS_ASSERT_EQ(j["receipt"]["tip"].get<std::string>(), std::string("9"));
+    LOGOS_ASSERT_EQ(j["bedrock_status"].get<std::string>(), std::string("pending"));
+    assertUnboundCheckpoint(j);
+    assertChainEnvelope(j);
+
+    inclusion.role = FfiTransactionRole_Fee;
+    inclusion.receipt = FfiTransactionReceiptLookup{};
+    inclusion.receipt.status = FfiReceiptStatus_Unknown;
+    MockWalletFfiCapture::nextInclusion = inclusion;
+    j = parseObject(module.get_transaction_inclusion(TX_HASH));
+    LOGOS_ASSERT_EQ(j["role"].get<std::string>(), std::string("fee"));
+    LOGOS_ASSERT_EQ(j["outcome"].get<std::string>(), std::string("none"));
+    LOGOS_ASSERT_TRUE(j["receipt"].is_null());
+
+    FfiTransactionInclusion unsettled{};
+    unsettled.status = FfiInclusionStatus_Unsettled;
+    unsettled.provenance = provenanceOf(0x5a, 0xa1);
+    MockWalletFfiCapture::nextInclusion = unsettled;
+    j = parseObject(module.get_transaction_inclusion(TX_HASH));
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("unsettled"));
+    LOGOS_ASSERT_TRUE(j["error"].is_null());
+    LOGOS_ASSERT_TRUE(j["block"].is_null());
+
+    unsettled.status = FfiInclusionStatus_NotFound;
+    MockWalletFfiCapture::nextInclusion = unsettled;
+    j = parseObject(module.get_transaction_inclusion(TX_HASH));
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("not_found"));
+
+    j = parseObject(module.get_transaction_inclusion("0x" + TX_HASH));
+    LOGOS_ASSERT_EQ(j["error"]["kind"].get<std::string>(), std::string("invalid_hash"));
+}
+
+LOGOS_TEST(u2_conflicting_unbound_finalized_reports_establish_no_checkpoint) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetChainMocks();
+    LEZCoreModule module;
+    setHeader(20, 0xaa, FfiBedrockStatus_Finalized, 0xa1);
+    const auto first = parseObject(module.get_block_header("20"));
+    LOGOS_ASSERT_EQ(first["status"].get<std::string>(), std::string("found"));
+    assertUnboundCheckpoint(first);
+
+    setHeader(20, 0xbb, FfiBedrockStatus_Finalized, 0xb2);
+    const auto second = parseObject(module.get_block_header("20"));
+    LOGOS_ASSERT_EQ(second["status"].get<std::string>(), std::string("found"));
+    LOGOS_ASSERT_EQ(second["header"]["hash"].get<std::string>(), hex32(0xbb));
+    assertUnboundCheckpoint(second);
+}
+
+LOGOS_TEST(u2_concurrent_unbound_reports_never_establish_checkpoints) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetChainMocks();
+    LEZCoreModule module;
+
+    setHeader(20, 0xcc, FfiBedrockStatus_Pending, 0xa1);
+    MockWalletFfiCapture::firstHeaderReply = MockWalletFfiCapture::nextHeaderLookup;
+    setHeader(20, 0xaa, FfiBedrockStatus_Finalized, 0xb2);
+    MockWalletFfiCapture::secondHeaderReply = MockWalletFfiCapture::nextHeaderLookup;
+    MockWalletFfiCapture::concurrentHeaderReplies.store(true);
+
+    auto waitFor = [](const std::atomic<bool>& flag) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!flag.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        return flag.load();
+    };
+    std::string lagging_reply;
+    std::string finalized_reply;
+    std::atomic<bool> finalized_done{false};
+    std::thread first([&] { lagging_reply = module.get_block_header("20"); });
+    const bool first_entered = waitFor(MockWalletFfiCapture::firstHeaderEntered);
+    std::thread second([&] {
+        finalized_reply = module.get_block_header("20");
+        finalized_done.store(true);
+    });
+    const bool finalized_before_release = waitFor(finalized_done);
+    MockWalletFfiCapture::releaseFirstHeader.store(true);
+    first.join();
+    second.join();
+    MockWalletFfiCapture::concurrentHeaderReplies.store(false);
+
+    LOGOS_ASSERT_TRUE(first_entered);
+    LOGOS_ASSERT_TRUE(finalized_before_release);
+
+    const auto finalized = parseObject(finalized_reply);
+    const auto lagging = parseObject(lagging_reply);
+    LOGOS_ASSERT_EQ(finalized["status"].get<std::string>(), std::string("found"));
+    LOGOS_ASSERT_EQ(lagging["status"].get<std::string>(), std::string("found"));
+    assertUnboundCheckpoint(finalized);
+    assertUnboundCheckpoint(lagging);
+}
+
+LOGOS_TEST(u2_unbound_reports_do_not_create_cross_endpoint_checkpoints) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetChainMocks();
+    LEZCoreModule module;
+    setHeader(30, 0xaa, FfiBedrockStatus_Finalized, 0xa1, 0x5a);
+    assertUnboundCheckpoint(parseObject(module.get_block_header("30")));
+
+    setHeader(25, 0xcc, FfiBedrockStatus_Pending, 0xb2, 0x5a);
+    auto j = parseObject(module.get_block_header("25"));
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("found"));
+    assertUnboundCheckpoint(j);
+
+    FfiChainHead head{};
+    head.status = FfiChainHeadStatus_Present;
+    head.head = viewOf(30, 0xdd, FfiBedrockStatus_Finalized);
+    head.provenance = provenanceOf(0x5a, 0xb2);
+    MockWalletFfiCapture::nextChainHead = head;
+    assertUnboundCheckpoint(parseObject(module.get_chain_head()));
+
+    head.status = FfiChainHeadStatus_Empty;
+    MockWalletFfiCapture::nextChainHead = head;
+    j = parseObject(module.get_chain_head());
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("empty"));
+    assertUnboundCheckpoint(j);
+}
+
+LOGOS_TEST(u2_an_unverified_zone_is_not_recorded) {
+    auto t = LogosTestContext("logos_execution_zone");
+    resetChainMocks();
+    LEZCoreModule module;
+    setHeader(30, 0xaa, FfiBedrockStatus_Finalized, 0xa1, 0x5a, FfiZoneVerification_Unverified);
+    auto j = parseObject(module.get_block_header("30"));
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("found"));
+    LOGOS_ASSERT_EQ(j["checkpoint"]["verdict"].get<std::string>(), std::string("unverified_zone"));
+    LOGOS_ASSERT_EQ(j["provenance"]["endpoint_zone_verification"].get<std::string>(), std::string("unverified"));
+    setHeader(30, 0xbb, FfiBedrockStatus_Pending, 0xa1, 0x5a);
+    j = parseObject(module.get_block_header("30"));
+    LOGOS_ASSERT_EQ(j["status"].get<std::string>(), std::string("found"));
+    assertUnboundCheckpoint(j);
 }

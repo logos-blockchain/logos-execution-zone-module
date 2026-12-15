@@ -3,6 +3,7 @@
 #include <core_ffi.h>
 
 #include <nlohmann/json.hpp>
+#include <cstring>
 #include <string>
 
 // FFI marshalling helpers
@@ -88,6 +89,55 @@ namespace marshalling {
     bool accountStrToBytes32(const std::string& account_id, FfiBytes32* out);
 
     nlohmann::json ffiTransactionToJson(const FfiTransaction& tx);
+    // A receipt as the block JSON carries it ("success", "gas_exec", "gas_stor", "fee_base", "tip",
+    // "refund", all numbers decimal strings), plus "charged": fee_base + tip, exactly, or null if
+    // that sum does not fit a u128.
+    nlohmann::json ffiReceiptToJson(const FfiTransactionReceipt& receipt);
+
+    // Owns what one FFI result owns, releasing it with `Release` on every path out of scope,
+    // exceptions included. Value-initialised, so releasing an unfilled result is a no-op.
+    template <typename T, void (*Release)(T*)>
+    class FfiOwned {
+    public:
+        FfiOwned() = default;
+        FfiOwned(const FfiOwned&) = delete;
+        FfiOwned& operator=(const FfiOwned&) = delete;
+        ~FfiOwned() { Release(&value); }
+
+        T value{};
+    };
+
+    // The raw integer an FFI enum field holds. A C enum crossing the FFI may carry a value no
+    // enumerator names; reading it through the C++ enum type would be undefined behaviour, so
+    // classification reads the bytes instead.
+    template <typename E>
+    int64_t rawEnum(const E& value) {
+        static_assert(sizeof(E) == sizeof(int32_t) || sizeof(E) == sizeof(int64_t), "C enums are int-sized");
+        if constexpr (sizeof(E) == sizeof(int32_t)) {
+            int32_t raw = 0;
+            std::memcpy(&raw, &value, sizeof raw);
+            return raw;
+        } else {
+            int64_t raw = 0;
+            std::memcpy(&raw, &value, sizeof raw);
+            return raw;
+        }
+    }
+
+    // T32-U2 chain lookups. Each enum name is the lower-case JSON spelling; nullptr for a value
+    // outside the enum, which callers report as an internal error rather than guess.
+    const char* bedrockStatusName(const FfiBedrockStatus& status);
+    const char* transactionRoleName(const FfiTransactionRole& role);
+    const char* chainViolationName(const FfiChainViolation& violation);
+    nlohmann::json chainProvenanceToJson(const FfiChainProvenance& provenance);
+    // {"block_id", "hash", "prev_block_hash", "timestamp", "bedrock_status", "transaction_count",
+    // "receipt_count"}; false for an unknown status.
+    bool blockHeaderViewToJson(const FfiBlockHeaderView& view, nlohmann::json* out);
+    // The header fields of a verified block plus "transactions", each with "position", "role" and
+    // "receipt"; false when `roles` or the receipts do not line up with the transactions.
+    bool ffiVerifiedBlockToJson(const FfiBlock& block, const FfiVec_FfiTransactionRole& roles, nlohmann::json* out);
+    // fee_base + tip as a decimal string; "" if the sum does not fit a u128.
+    std::string chargedFeeDecimal(const FfiFeeReceipt& fee);
     // Each transaction carries its `receipt`; null for the trailing fee and clock transactions.
     nlohmann::json ffiBlockToJson(const FfiBlock& block);
     // { state: "Bootstrapping"|"Online", height, target_slot, replayed_up_to_slot, is_our_turn };
