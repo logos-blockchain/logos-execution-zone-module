@@ -251,6 +251,32 @@ namespace marshalling {
         }
     } // namespace
 
+    std::string chargedFeeDecimal(const FfiFeeReceipt& fee) {
+        __uint128_t base = 0;
+        __uint128_t tip = 0;
+        for (int i = 15; i >= 0; --i) {
+            base = (base << 8) | fee.fee_base.data[i];
+            tip = (tip << 8) | fee.tip.data[i];
+        }
+        __uint128_t charged = 0;
+        if (__builtin_add_overflow(base, tip, &charged)) {
+            return {};
+        }
+        uint8_t le[16];
+        for (int i = 0; i < 16; ++i) {
+            le[i] = static_cast<uint8_t>(charged & 0xff);
+            charged >>= 8;
+        }
+        return u128LeToDecimal(le);
+    }
+
+    nlohmann::json ffiReceiptToJson(const FfiTransactionReceipt& receipt) {
+        nlohmann::json obj = receiptToJson(receipt);
+        const std::string charged = chargedFeeDecimal(receipt.fee);
+        obj["charged"] = charged.empty() ? nlohmann::json(nullptr) : nlohmann::json(charged);
+        return obj;
+    }
+
     nlohmann::json ffiTransactionToJson(const FfiTransaction& tx) {
         nlohmann::json obj;
 

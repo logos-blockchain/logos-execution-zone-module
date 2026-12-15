@@ -32,6 +32,11 @@ std::atomic<bool> holdSequencerStart{false};
 std::atomic<int> sequencerStartsFinished{0};
 std::atomic<int> sequencerStops{0};
 FeeSettings feeSettingsAtLastSend;
+FfiTransactionReceiptLookup nextReceiptLookup{};
+bool nextTransactionFound = false;
+uint64_t nextTransactionBlockId = 0;
+uint8_t lastLookupHash[32] = {};
+int liveLookupTransactions = 0;
 } // namespace MockWalletFfiCapture
 
 namespace {
@@ -606,6 +611,58 @@ FfiOperationError wallet_ffi_poll_transaction_status(WalletHandle *handle, FfiBy
     const int err = LogosCMockStore::instance().getReturn<int>("wallet_ffi_poll_transaction_status");
     *transaction_status = (err == 0);
     return static_cast<FfiOperationError>(err);
+}
+
+// Mirrors core_ffi: the output is reset first, and filled only on success.
+FfiOperationError wallet_ffi_get_transaction_receipt(WalletHandle*, FfiBytes32 tx_hash, FfiTransactionReceiptLookup* out_lookup) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_get_transaction_receipt");
+    if (!out_lookup) {
+        return FfiOperationError_NullPointer;
+    }
+    std::memcpy(MockWalletFfiCapture::lastLookupHash, tx_hash.data, 32);
+    *out_lookup = FfiTransactionReceiptLookup{};
+    out_lookup->status = FfiReceiptStatus_Unknown;
+    const int err = LogosCMockStore::instance().getReturn<int>("wallet_ffi_get_transaction_receipt");
+    if (err == 0) {
+        *out_lookup = MockWalletFfiCapture::nextReceiptLookup;
+    }
+    return static_cast<FfiOperationError>(err);
+}
+
+FfiOperationError wallet_ffi_get_transaction(WalletHandle*, FfiBytes32 tx_hash, FfiTransactionLookup* out_lookup) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_get_transaction");
+    if (!out_lookup) {
+        return FfiOperationError_NullPointer;
+    }
+    std::memcpy(MockWalletFfiCapture::lastLookupHash, tx_hash.data, 32);
+    *out_lookup = FfiTransactionLookup{false, 0, nullptr};
+    const int err = LogosCMockStore::instance().getReturn<int>("wallet_ffi_get_transaction");
+    if (err == 0 && MockWalletFfiCapture::nextTransactionFound) {
+        auto* body = new FfiPublicTransactionBody{};
+        body->hash = tx_hash;
+        auto* tx = new FfiTransaction{};
+        tx->kind = FfiTransactionKind_Public;
+        tx->body.public_body = body;
+        tx->body.private_body = nullptr;
+        out_lookup->found = true;
+        out_lookup->block_id = MockWalletFfiCapture::nextTransactionBlockId;
+        out_lookup->transaction = tx;
+        ++MockWalletFfiCapture::liveLookupTransactions;
+    }
+    return static_cast<FfiOperationError>(err);
+}
+
+void wallet_ffi_free_transaction_lookup(FfiTransactionLookup* lookup) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_free_transaction_lookup");
+    if (!lookup) {
+        return;
+    }
+    if (lookup->transaction) {
+        delete lookup->transaction->body.public_body;
+        delete lookup->transaction;
+        --MockWalletFfiCapture::liveLookupTransactions;
+    }
+    *lookup = FfiTransactionLookup{false, 0, nullptr};
 }
 
 // === Bridge (L1 Bedrock <-> L2) ===

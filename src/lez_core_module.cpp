@@ -1129,6 +1129,131 @@ bool LEZCoreModule::poll_transaction_status(const std::string& tx_hash_hex) {
     return is_found;
 }
 
+// === Remote transaction lookups ===
+
+namespace {
+
+// Every lookup answer carries these, so a caller never mistakes a receipt for finality.
+nlohmann::json lookupEnvelope(const std::string& status) {
+    nlohmann::json out;
+    out["status"] = status;
+    out["tx_hash"] = nullptr;
+    out["reported_by"] = "sequencer";
+    out["finality"] = "unproven";
+    out["error"] = nullptr;
+    return out;
+}
+
+// Exactly 64 hex digits: no prefix, no whitespace. Anything looser is refused rather than guessed.
+bool parseTxHash(const std::string& tx_hash_hex, FfiBytes32* out) {
+    return isHex(tx_hash_hex, 64) && hexToBytes32(tx_hash_hex, out);
+}
+
+const char* lookupErrorKind(FfiOperationError error) {
+    switch (error) {
+    case FfiOperationError_NetworkError:
+        return "transport";
+    case FfiOperationError_SerializationError:
+        return "decode";
+    case FfiOperationError_QueryError:
+        return "query";
+    case FfiOperationError_NullPointer:
+        return "wallet_unavailable";
+    default:
+        return "internal";
+    }
+}
+
+std::string lookupError(nlohmann::json out, const char* method, const std::string& kind, int ffi_error) {
+    nlohmann::json error;
+    error["kind"] = kind;
+    if (ffi_error >= 0) {
+        error["ffi_error"] = ffi_error;
+        error["message"] = std::string(method) + ": wallet FFI error " + std::to_string(ffi_error);
+    } else {
+        error["ffi_error"] = nullptr;
+        error["message"] = std::string(method) + ": " + kind;
+    }
+    out["status"] = "error";
+    out["error"] = error;
+    fprintf(stderr, "%s\n", error["message"].get<std::string>().c_str());
+    return jsonToCompactString(out);
+}
+
+} // namespace
+
+std::string LEZCoreModule::get_transaction_by_hash(const std::string& tx_hash_hex) {
+    constexpr const char* method = "get_transaction_by_hash";
+    nlohmann::json out = lookupEnvelope("not_found");
+    out["block_id"] = nullptr;
+    out["transaction"] = nullptr;
+
+    FfiBytes32 tx_hash{};
+    if (!parseTxHash(tx_hash_hex, &tx_hash)) {
+        return lookupError(out, method, "invalid_hash", -1);
+    }
+    out["tx_hash"] = bytes32ToHex(tx_hash);
+
+    FfiTransactionLookup lookup{};
+
+    // The FFI owns the nested allocation. Release it on
+    // every return path, including JSON conversion exceptions.
+    struct LookupGuard {
+        FfiTransactionLookup& value;
+
+        ~LookupGuard() {
+            wallet_ffi_free_transaction_lookup(&value);
+        }
+    } guard{lookup};
+    const FfiOperationError error = wallet_ffi_get_transaction(walletHandle, tx_hash, &lookup);
+    if (error != FfiOperationError_Success) {
+        return lookupError(out, method, lookupErrorKind(error), static_cast<int>(error));
+    }
+    if (lookup.found != (lookup.transaction != nullptr)) {
+        return lookupError(out, method, "internal", -1);
+    }
+    if (lookup.found) {
+        out["status"] = "found";
+        out["block_id"] = u64ToString(lookup.block_id);
+        out["transaction"] = ffiTransactionToJson(*lookup.transaction);
+    }
+    return jsonToCompactString(out);
+}
+
+std::string LEZCoreModule::get_transaction_receipt(const std::string& tx_hash_hex) {
+    constexpr const char* method = "get_transaction_receipt";
+    nlohmann::json out = lookupEnvelope("unknown");
+    out["fee_exempt"] = false;
+    out["receipt"] = nullptr;
+
+    FfiBytes32 tx_hash{};
+    if (!parseTxHash(tx_hash_hex, &tx_hash)) {
+        return lookupError(out, method, "invalid_hash", -1);
+    }
+    out["tx_hash"] = bytes32ToHex(tx_hash);
+
+    FfiTransactionReceiptLookup lookup{};
+    const FfiOperationError error = wallet_ffi_get_transaction_receipt(walletHandle, tx_hash, &lookup);
+    if (error != FfiOperationError_Success) {
+        return lookupError(out, method, lookupErrorKind(error), static_cast<int>(error));
+    }
+    switch (lookup.status) {
+    case FfiReceiptStatus_Unknown:
+        return jsonToCompactString(out);
+    case FfiReceiptStatus_Applied:
+        out["status"] = "applied";
+        break;
+    case FfiReceiptStatus_Reverted:
+        out["status"] = "reverted";
+        break;
+    default:
+        return lookupError(out, method, "internal", -1);
+    }
+    out["fee_exempt"] = lookup.fee_exempt;
+    out["receipt"] = ffiReceiptToJson(lookup.receipt);
+    return jsonToCompactString(out);
+}
+
 // === Wallet Lifecycle ===
 
 // Both pass `json_args` through: core_ffi parses it, refusing unknown fields, and logs why.
