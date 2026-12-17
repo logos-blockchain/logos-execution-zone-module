@@ -561,6 +561,69 @@ void wallet_ffi_free_transaction_result(FfiTransactionResult *result) {
     }
 } 
 
+FfiOperationError wallet_ffi_create_new_group(WalletHandle *handle, const char *label_c) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_create_new_group");
+    const int err = LOGOS_CMOCK_RETURN(int, "wallet_ffi_create_new_group");
+    return static_cast<FfiOperationError>(err);
+}
+
+enum FfiOperationError wallet_ffi_create_sealing_key(struct WalletHandle *handle,
+                                                     char **out_sealing_public_key) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_create_sealing_key");
+    const FfiOperationError err = static_cast<FfiOperationError>(LOGOS_CMOCK_RETURN(int, "wallet_ffi_create_sealing_key"));
+    if (err == FfiOperationError_Success && out_sealing_public_key && &out_sealing_public_key) {
+        *out_sealing_public_key = strdup("56015601");
+    }
+    return err;
+                                                     }
+
+enum FfiOperationError wallet_ffi_create_private_shared_account(struct WalletHandle *handle,
+                                                                const char *group_label,
+                                                                struct FfiBytes32 derivation_id,
+                                                                FfiAccountId *out_account_id,
+                                                                struct FfiPrivateAccountKeys *out_keys) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_create_private_shared_account");
+    const FfiOperationError err = static_cast<FfiOperationError>(LOGOS_CMOCK_RETURN(int, "wallet_ffi_create_private_shared_account"));
+    if (err == FfiOperationError_Success && out_account_id && out_keys) {
+        memset(out_account_id->data, 0xAB, sizeof(out_account_id->data));
+        FfiBytes32 npk{};
+        for (size_t i = 0; i < sizeof(npk.data); ++i) {
+            npk.data[i] = static_cast<uint8_t>(i + 1);
+        }
+            
+        auto* data = static_cast<uint8_t*>(std::malloc(1184));
+        for (size_t i = 0; i < 1184; ++i) {
+            data[i] = static_cast<uint8_t>((i * 7 + 3) & 0xFF);
+        }
+
+        out_keys->nullifier_public_key = npk;
+        out_keys->viewing_public_key.entries  = data;
+        out_keys->viewing_public_key.len      = 1184;
+        out_keys->viewing_public_key.capacity = 1184;
+    }
+    return err;
+                                                                }
+
+enum FfiOperationError wallet_ffi_invite_shared_account(struct WalletHandle *handle,
+                                                        const char *key,
+                                                        const char *label_c,
+                                                        char **out_sealed_message) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_invite_shared_account");
+    const FfiOperationError err = static_cast<FfiOperationError>(LOGOS_CMOCK_RETURN(int, "wallet_ffi_invite_shared_account"));
+    if (err == FfiOperationError_Success && out_sealed_message && &out_sealed_message) {
+        *out_sealed_message = strdup("5601560156015601");
+    }
+    return err;
+                                                        }
+
+enum FfiOperationError wallet_ffi_join_shared_account(struct WalletHandle *handle,
+                                                      const char *sealed_message,
+                                                      const char *label_c) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_join_shared_account");
+    const int err = LOGOS_CMOCK_RETURN(int, "wallet_ffi_join_shared_account");
+    return static_cast<FfiOperationError>(err);
+                                                      }
+
 void wallet_ffi_free_ffi_program(FfiProgram *ffi_program) {
     LOGOS_CMOCK_RECORD("wallet_ffi_free_ffi_program");
     if (ffi_program && ffi_program->elf_data) {

@@ -13,8 +13,10 @@
     # Latest main commit
     nix-bundle-lgx.url = "github:logos-co/nix-bundle-lgx?rev=e65d38263f2e1e6bca274d676684350b0fb54185";
     lez-rust-overlay.url = "github:oxalica/rust-overlay/b2ccad3b67335d368eef49ec48b9c8166858e73d";
+    # Shared accounts in FFI commit
+    # TODO: replace with new stable version, when appliable.
     logos-execution-zone = {
-      url = "github:logos-blockchain/logos-execution-zone?ref=v0.4.1";
+      url = "github:logos-blockchain/logos-execution-zone?ref=9fa4f2fc9c6c21bb518f9ea8f3d87e887a5fda7d";
       inputs.rust-overlay.follows = "lez-rust-overlay";
     };
   };
