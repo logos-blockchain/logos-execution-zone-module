@@ -14,8 +14,13 @@
     nix-bundle-lgx.url = "github:logos-co/nix-bundle-lgx?rev=e65d38263f2e1e6bca274d676684350b0fb54185";
     lez-rust-overlay.url = "github:oxalica/rust-overlay/b2ccad3b67335d368eef49ec48b9c8166858e73d";
     logos-execution-zone = {
-      url = "github:logos-blockchain/logos-execution-zone?ref=v0.4.1";
+      url = "github:logos-blockchain/logos-execution-zone?rev=d9224c9b7a0438702451bd28a994e8b0e3469681";
       inputs.rust-overlay.follows = "lez-rust-overlay";
+    };
+    # Node 0.4.0, the node the zone SDK's module backend in logos-execution-zone pins.
+    blockchain_module = {
+      url = "github:logos-blockchain/logos-blockchain-module?ref=0.4.0";
+      inputs.logos-module-builder.follows = "logos-module-builder";
     };
   };
 
@@ -28,7 +33,8 @@
         externalLibInputs = {
           core_ffi = {
             input = inputs.logos-execution-zone;
-            packages.default = "core";
+            # Reaches the node through `blockchain_module` for a `logos-module://` node URL.
+            packages.default = "core-module-backend";
           };
         };
         tests = {
