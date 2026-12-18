@@ -43,6 +43,14 @@ extern std::atomic<bool> holdSequencerStart;
 extern std::atomic<int> sequencerStartsFinished;
 extern std::atomic<int> sequencerStops;
 
+// Remote lookups: the next answers, the last hash asked about, and how many transactions handed
+// out by wallet_ffi_get_transaction are not yet released. Tests set the answers they need.
+extern FfiTransactionReceiptLookup nextReceiptLookup;
+extern bool nextTransactionFound;
+extern uint64_t nextTransactionBlockId;
+extern uint8_t lastLookupHash[32];
+extern int liveLookupTransactions;
+
 extern FeeSettings feeSettings;
 extern FeeSettings feeSettingsAtLastSend;
 

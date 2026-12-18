@@ -88,6 +88,12 @@ namespace marshalling {
     bool accountStrToBytes32(const std::string& account_id, FfiBytes32* out);
 
     nlohmann::json ffiTransactionToJson(const FfiTransaction& tx);
+    // A receipt as the block JSON carries it ("success", "gas_exec", "gas_stor", "fee_base", "tip",
+    // "refund", all numbers decimal strings), plus "charged": fee_base + tip, exactly, or null if
+    // that sum does not fit a u128.
+    nlohmann::json ffiReceiptToJson(const FfiTransactionReceipt& receipt);
+    // fee_base + tip as a decimal string; "" if the sum does not fit a u128.
+    std::string chargedFeeDecimal(const FfiFeeReceipt& fee);
     // Each transaction carries its `receipt`; null for the trailing fee and clock transactions.
     nlohmann::json ffiBlockToJson(const FfiBlock& block);
     // { state: "Bootstrapping"|"Online", height, target_slot, replayed_up_to_slot, is_our_turn };

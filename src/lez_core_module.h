@@ -139,6 +139,31 @@ public:
 
     bool poll_transaction_status(const std::string& tx_hash_hex);
 
+    // === Remote transaction lookups (the wallet's sequencer, by hash) ===
+    // Read-only: nothing is signed, no keys or wallet storage are read, and the sequencer learns
+    // only the hash asked about. `tx_hash_hex` must be exactly 64 hex digits (no 0x, no spaces).
+    // Both always return a JSON object with "status", "tx_hash" (normalised lower-case hex, null
+    // for an invalid hash), "reported_by": "sequencer", "finality": "unproven" and "error": null,
+    // or, when "status" is "error", {"kind", "ffi_error", "message"} with "kind" one of
+    // "invalid_hash", "transport" (unreachable/no answer), "decode" (undecodable reply), "query"
+    // (the sequencer answered with an error, or with another transaction), "wallet_unavailable",
+    // "internal". An error is never an absent record: retry it; do not read it as "not found".
+    //
+    // get_transaction_by_hash: "status" "found" | "not_found" | "error", "block_id" (decimal
+    // string or null), "transaction" (as `getTransaction` renders one, or null).
+    //
+    // get_transaction_receipt: "status" "applied" | "reverted" | "unknown" | "error";
+    // "fee_exempt" (all fee fields zero); "receipt" null unless applied or reverted, else
+    // {"success", "gas_exec", "gas_stor", "fee_base", "tip", "refund", "charged"}, all numbers
+    // exact decimal strings, "charged" = fee_base + tip. A reverted transaction still paid it.
+    // "unknown": the sequencer has no receipt for the hash, which is also the case for a block's
+    // trailing fee and clock transactions. A receipt is what the sequencer reports, not a proof
+    // that the transaction is final.
+    //
+    // Each signature MUST stay on a single line (see getTransactionsByAccount).
+    std::string get_transaction_by_hash(const std::string& tx_hash_hex);
+    std::string get_transaction_receipt(const std::string& tx_hash_hex);
+
     // === Bridge (L1 Bedrock <-> L2) ===
     std::string bridge_withdraw(const std::string& from_hex, const std::string& bedrock_account_pk_hex, uint64_t amount, const std::string& fee_params_json, bool dry_run);
 
