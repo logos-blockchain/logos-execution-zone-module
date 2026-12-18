@@ -602,6 +602,94 @@ LOGOS_TEST(send_generic_private_transaction_with_accounts_mentions_each_kind) {
     }
 }
 
+// The PDA of program 0xCC and seed 0xDD, as the mock derives it; with the arguments swapped the
+// mock gives 0x44.
+static const std::string PDA_ID = std::string(64, '7');
+
+// Program 0xCC's PDA under seed 0xDD; `extra` adds fields, such as an "account_id".
+static std::string pdaAccount(const std::string& extra = "") {
+    return R"({"kind": "public_pda", "program": ")" + VALID_ID_C + R"(", "seed": ")" + VALID_ID_D + "\"" + extra + "}";
+}
+
+static std::string pdaAccountWithId(const std::string& account_id) {
+    return pdaAccount(R"(, "account_id": ")" + account_id + "\"");
+}
+
+LOGOS_TEST(send_generic_private_transaction_with_accounts_mentions_a_public_pda) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    const nlohmann::json obj = sendWithAccounts(module, {describedAccount("private_owned", VALID_ID), pdaAccount()});
+    LOGOS_ASSERT_TRUE(obj["success"].get<bool>());
+    const auto& mentions = MockWalletFfiCapture::lastMentions;
+    LOGOS_ASSERT_EQ(mentions.size(), static_cast<size_t>(2));
+    LOGOS_ASSERT_EQ(mentions[1].identity.kind, FfiAccountIdentityKind_PublicPda);
+    // Derived from program and seed, in that order.
+    LOGOS_ASSERT_TRUE(bytesEqual(mentions[1].identity.account_id, 0x77));
+    LOGOS_ASSERT_TRUE(bytesEqual(mentions[1].identity.authority, 0xCC));
+    LOGOS_ASSERT_TRUE(bytesEqual(mentions[1].identity.seed, 0xDD));
+    LOGOS_ASSERT_TRUE(bytesEqual(mentions[1].program_account_id, 0xCC));
+    // A PDA has no key: it is mentioned without authorization, as LEZ's own callers mention one.
+    LOGOS_ASSERT_TRUE(mentions[0].authorizes);
+    LOGOS_ASSERT_FALSE(mentions[1].authorizes);
+}
+
+LOGOS_TEST(send_generic_private_transaction_with_accounts_takes_a_public_pda_with_its_account_id) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    LOGOS_ASSERT_TRUE(sendWithAccounts(module, {pdaAccountWithId(PDA_ID)})["success"].get<bool>());
+    LOGOS_ASSERT_TRUE(bytesEqual(MockWalletFfiCapture::lastMentions[0].identity.account_id, 0x77));
+}
+
+LOGOS_TEST(send_generic_private_transaction_with_accounts_rejects_malformed_public_pdas) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {R"({"kind": "public_pda", "seed": ")" + VALID_ID_D + R"("})", R"(needs a 32-byte "program")"},
+        {R"({"kind": "public_pda", "program": 204, "seed": ")" + VALID_ID_D + R"("})", R"(needs a 32-byte "program")"},
+        {R"({"kind": "public_pda", "program": "cc", "seed": ")" + VALID_ID_D + R"("})", R"(needs a 32-byte "program")"},
+        {R"({"kind": "public_pda", "program": ")" + VALID_ID_C + R"("})", R"(needs a 32-byte "seed")"},
+        {R"({"kind": "public_pda", "program": ")" + VALID_ID_C + R"(", "seed": "dd"})", R"(needs a 32-byte "seed")"},
+        {pdaAccountWithId("bad"), R"("account_id", when given, must be 32 bytes)"},
+        {pdaAccount(R"(, "account_id": 7)"), R"("account_id", when given, must be 32 bytes)"},
+        {pdaAccountWithId(VALID_ID_2), "is not the PDA"},
+        // The PDA of the same bytes with program and seed swapped.
+        {pdaAccountWithId(std::string(64, '4')), "is not the PDA"},
+    };
+    for (const auto& [account, expected_error] : cases) {
+        const nlohmann::json obj = sendWithAccounts(module, {account});
+        LOGOS_ASSERT_FALSE(obj["success"].get<bool>());
+        LOGOS_ASSERT(obj["error"].get<std::string>().find(expected_error) != std::string::npos);
+    }
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_send_generic_private_transaction"));
+}
+
+LOGOS_TEST(send_generic_private_transaction_with_accounts_never_frees_a_public_pda_through_the_ffi) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    // Built by the module, not the FFI: nothing in it was allocated by Rust. Only the resolved
+    // private account goes back through the FFI's free.
+    LOGOS_ASSERT_TRUE(
+        sendWithAccounts(module, {describedAccount("private_owned", VALID_ID), pdaAccount()})["success"].get<bool>()
+    );
+    LOGOS_ASSERT_EQ(t.cFunctionCallCount("wallet_ffi_free_account_identity"), 1);
+}
+
+LOGOS_TEST(send_generic_private_transaction_with_accounts_frees_only_resolved_accounts_on_a_bad_entry_after_a_pda) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    const nlohmann::json obj = sendWithAccounts(
+        module, {describedAccount("private_owned", VALID_ID), pdaAccount(), describedAccount("public_no_sign", "bad")}
+    );
+    LOGOS_ASSERT_FALSE(obj["success"].get<bool>());
+    LOGOS_ASSERT_EQ(t.cFunctionCallCount("wallet_ffi_free_account_identity"), 1);
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_send_generic_private_transaction"));
+}
+
 LOGOS_TEST(send_generic_private_transaction_with_accounts_never_frees_a_foreign_account_through_the_ffi) {
     auto t = LogosTestContext("logos_execution_zone");
     LEZCoreModule module;

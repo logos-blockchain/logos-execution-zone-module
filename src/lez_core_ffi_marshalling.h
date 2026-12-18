@@ -53,6 +53,8 @@ namespace marshalling {
         constexpr auto KindPublic = "public";
         constexpr auto KindPublicNoSign = "public_no_sign";
         constexpr auto KindPrivateForeign = "private_foreign";
+        constexpr auto KindPublicPda = "public_pda";
+        constexpr auto Seed = "seed";
     } // namespace JsonKeys
 
     // Lower-case hex of `length` raw bytes (32-byte hashes/ids/keys).
