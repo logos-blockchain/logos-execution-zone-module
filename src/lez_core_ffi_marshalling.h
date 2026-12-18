@@ -38,6 +38,8 @@ namespace marshalling {
         constexpr auto AccountId = "account_id";
         constexpr auto IsPublic = "is_public";
         constexpr auto Secrets = "secrets";
+        constexpr auto AuthData = "auth_data";
+        constexpr auto Next = "next";
         constexpr auto Kind = "kind";
         constexpr auto KindDisclosed = "disclosed";
         constexpr auto KindShadow = "shadow";

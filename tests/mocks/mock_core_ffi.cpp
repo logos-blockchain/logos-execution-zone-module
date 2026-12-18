@@ -32,6 +32,10 @@ std::atomic<bool> holdSequencerStart{false};
 std::atomic<int> sequencerStartsFinished{0};
 std::atomic<int> sequencerStops{0};
 FeeSettings feeSettingsAtLastSend;
+std::string lastImportedSecretHex;
+FfiBytes32 lastSigningAccountId{};
+std::vector<uint8_t> lastSignedMessage;
+int witnessEntriesFreed = 0;
 } // namespace MockWalletFfiCapture
 
 namespace {
@@ -175,6 +179,43 @@ FfiOperationError wallet_ffi_create_account_public(WalletHandle*, FfiBytes32* ou
         memset(out_id->data, 0xAB, sizeof(out_id->data));
     }
     return static_cast<FfiOperationError>(err);
+}
+
+FfiOperationError wallet_ffi_import_public_account(WalletHandle*, const char* secret_hex) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_import_public_account");
+    MockWalletFfiCapture::lastImportedSecretHex = secret_hex ? secret_hex : "";
+    return static_cast<FfiOperationError>(LOGOS_CMOCK_RETURN(int, "wallet_ffi_import_public_account"));
+}
+
+// Writes 96 bytes of 0xCD as the auth data and a Schnorr next key committing to 0xEF bytes.
+FfiOperationError wallet_ffi_sign_public_transaction_message(
+    WalletHandle*, const FfiBytes32* account_id, const uint8_t* message, uintptr_t message_len,
+    FfiWitnessEntry* out_entry) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_sign_public_transaction_message");
+    MockWalletFfiCapture::lastSigningAccountId = account_id ? *account_id : FfiBytes32{};
+    MockWalletFfiCapture::lastSignedMessage.assign(message, message + message_len);
+    const int err = LOGOS_CMOCK_RETURN(int, "wallet_ffi_sign_public_transaction_message");
+    if (err == 0 && out_entry) {
+        auto* auth_data = new uint8_t[96];
+        memset(auth_data, 0xCD, 96);
+        out_entry->auth_data.entries = auth_data;
+        out_entry->auth_data.len = 96;
+        out_entry->auth_data.capacity = 96;
+        out_entry->next.key_type = FfiKeyType_Schnorr;
+        memset(out_entry->next.key_commitment.data, 0xEF, sizeof(out_entry->next.key_commitment.data));
+    }
+    return static_cast<FfiOperationError>(err);
+}
+
+void wallet_ffi_free_witness_entry(FfiWitnessEntry* entry) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_free_witness_entry");
+    ++MockWalletFfiCapture::witnessEntriesFreed;
+    if (entry) {
+        delete[] entry->auth_data.entries;
+        entry->auth_data.entries = nullptr;
+        entry->auth_data.len = 0;
+        entry->auth_data.capacity = 0;
+    }
 }
 
 FfiOperationError wallet_ffi_create_account_private(WalletHandle*, FfiBytes32* out_id) {

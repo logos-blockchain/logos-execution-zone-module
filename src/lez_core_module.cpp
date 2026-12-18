@@ -441,6 +441,14 @@ std::string LEZCoreModule::create_account_private() {
     return bytes32ToHex(id);
 }
 
+int64_t LEZCoreModule::import_public_account(const std::string& secret_hex) {
+    const FfiOperationError error = wallet_ffi_import_public_account(walletHandle, secret_hex.c_str());
+    if (error != FfiOperationError_Success) {
+        fprintf(stderr, "import_public_account: wallet FFI error %d\n", error);
+    }
+    return static_cast<int64_t>(error);
+}
+
 LogosList LEZCoreModule::list_accounts() {
     LogosList result = nlohmann::json::array();
     FfiAccountList list{};
@@ -541,6 +549,41 @@ std::string LEZCoreModule::get_private_account_keys(const std::string& account_i
     std::string result = ffiPrivateAccountKeysToJson(keys);
     primitives_ffi_free_private_account_keys(&keys);
     return result;
+}
+
+// === Signing ===
+
+std::string LEZCoreModule::sign_public_transaction_message(const std::string& account_id_hex, const std::vector<uint8_t>& message) {
+    nlohmann::json obj = nlohmann::json::object();
+    obj[JsonKeys::Success] = false;
+    obj[JsonKeys::AuthData] = std::string();
+    obj[JsonKeys::Next] = std::string();
+    obj[JsonKeys::Error] = std::string();
+
+    FfiBytes32 id{};
+    if (!hexToBytes32(account_id_hex, &id) || message.empty()) {
+        fprintf(stderr, "sign_public_transaction_message: invalid account_id_hex or empty message\n");
+        obj[JsonKeys::Error] = "account_id_hex must be 64 hex chars and message must not be empty";
+        return obj.dump();
+    }
+
+    FfiWitnessEntry entry{};
+    const FfiOperationError error =
+        wallet_ffi_sign_public_transaction_message(walletHandle, &id, message.data(), message.size(), &entry);
+    if (error != FfiOperationError_Success) {
+        fprintf(stderr, "sign_public_transaction_message: wallet FFI error %d\n", error);
+        obj[JsonKeys::Error] = "wallet FFI error " + std::to_string(error);
+        return obj.dump();
+    }
+
+    uint8_t next[33];
+    next[0] = static_cast<uint8_t>(entry.next.key_type);
+    memcpy(next + 1, entry.next.key_commitment.data, sizeof(entry.next.key_commitment.data));
+    obj[JsonKeys::Success] = true;
+    obj[JsonKeys::AuthData] = bytesToHex(entry.auth_data.entries, entry.auth_data.len);
+    obj[JsonKeys::Next] = bytesToHex(next, sizeof(next));
+    wallet_ffi_free_witness_entry(&entry);
+    return obj.dump();
 }
 
 // === Account Encoding ===

@@ -62,6 +62,9 @@ public:
     // === Account Management ===
     std::string create_account_public();
     std::string create_account_private();
+    // Imports a public account by its 32-byte secret (64 hex chars), so the wallet signs for an
+    // account created elsewhere. Returns 0 on success, else the wallet FFI error code.
+    int64_t import_public_account(const std::string& secret_hex);
     LogosList list_accounts();
 
     // === Account Queries ===
@@ -70,6 +73,16 @@ public:
     std::string get_account_private(const std::string& account_id_hex);
     std::string get_public_account_initial_key(const std::string& account_id_hex);
     std::string get_private_account_keys(const std::string& account_id_hex);
+
+    // === Signing ===
+    // Signs a public transaction message built by the caller with a public account this wallet
+    // holds. `message` is the message's borsh bytes (`bstr`, as for
+    // `send_generic_public_transaction`); the account must be its only signer. The wallet takes
+    // the nonce from the message and signs in its own zone; it builds and sends nothing.
+    // Returns { success, auth_data, next, error }: the account's witness entry, with `auth_data`
+    // as hex and `next` as the hex of the 33-byte key state it rotates to (key type byte, then
+    // the commitment).
+    std::string sign_public_transaction_message(const std::string& account_id_hex, const std::vector<uint8_t>& message);
 
     // === Account Encoding ===
     std::string account_id_to_base58(const std::string& account_id_hex);
