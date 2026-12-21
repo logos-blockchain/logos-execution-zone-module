@@ -103,7 +103,7 @@ sections:
           run: "ls lez-lgx/*.lgx"
 
       - title: "Build blockchain_module"
-        text: "`lez_core` depends on `blockchain_module`, so build its `.lgx` from the same flake ref this module pins:"
+        text: "`blockchain_module` is an optional dependency, which lets `lez_core` reach the node through it. Build its `.lgx` from the same flake ref this module pins:"
         run: "nix build 'github:logos-blockchain/logos-blockchain-module?ref=0.4.0#lgx' -o bm-lgx"
         code_block: "nix build 'github:logos-blockchain/logos-blockchain-module?ref=0.4.0#lgx' -o bm-lgx"
         extra_run:

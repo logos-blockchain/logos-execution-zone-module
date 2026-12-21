@@ -12,7 +12,8 @@
     "impl_class": "LEZCoreModule"
   },
   "main": "lez_core_plugin",
-  "dependencies": ["blockchain_module"],
+  "dependencies": [],
+  "optional_dependencies": ["blockchain_module"],
   "capabilities": [],
   "include": [],
 
