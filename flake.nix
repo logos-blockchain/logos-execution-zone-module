@@ -14,7 +14,7 @@
     nix-bundle-lgx.url = "github:logos-co/nix-bundle-lgx?rev=e65d38263f2e1e6bca274d676684350b0fb54185";
     lez-rust-overlay.url = "github:oxalica/rust-overlay/b2ccad3b67335d368eef49ec48b9c8166858e73d";
     logos-execution-zone = {
-      url = "github:logos-blockchain/logos-execution-zone?rev=d9224c9b7a0438702451bd28a994e8b0e3469681";
+      url = "github:logos-blockchain/logos-execution-zone?rev=149cb75ed46a326eb87b8d78815246fc693c0340";
       inputs.rust-overlay.follows = "lez-rust-overlay";
     };
     # Node 0.4.0, the node the zone SDK's module backend in logos-execution-zone pins.

@@ -215,17 +215,17 @@
         "rust-rapidsnark": "rust-rapidsnark_2"
       },
       "locked": {
-        "lastModified": 1797529086,
-        "narHash": "sha256-AhqPLTKC4jIbjnDaXapfenl/khhYBMz7XwxjLGZdHsM=",
+        "lastModified": 1797592280,
+        "narHash": "sha256-V0JXnbKcMxOb2vEBlLcCHZMdHP5IQ8Xum1Ms4+mzvaI=",
         "owner": "logos-blockchain",
         "repo": "logos-execution-zone",
-        "rev": "d9224c9b7a0438702451bd28a994e8b0e3469681",
+        "rev": "149cb75ed46a326eb87b8d78815246fc693c0340",
         "type": "github"
       },
       "original": {
         "owner": "logos-blockchain",
         "repo": "logos-execution-zone",
-        "rev": "d9224c9b7a0438702451bd28a994e8b0e3469681",
+        "rev": "149cb75ed46a326eb87b8d78815246fc693c0340",
         "type": "github"
       }
     },
