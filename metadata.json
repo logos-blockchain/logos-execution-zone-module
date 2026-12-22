@@ -1,7 +1,7 @@
 {
   "name": "lez_core",
   "display_name": "LEZ Core Module",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Logos Execution Zone Core Module for Logos Core",
   "author": "Logos Blockchain Team",
   "type": "core",
@@ -12,7 +12,8 @@
     "impl_class": "LEZCoreModule"
   },
   "main": "lez_core_plugin",
-  "dependencies": ["blockchain_module"],
+  "dependencies": [],
+  "optional_dependencies": ["blockchain_module"],
   "capabilities": [],
   "include": [],
 
