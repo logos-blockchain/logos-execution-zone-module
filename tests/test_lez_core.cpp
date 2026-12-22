@@ -70,6 +70,18 @@ LOGOS_TEST(create_account_public_returns_empty_on_error) {
     LOGOS_ASSERT_TRUE(module.create_account_public().empty());
 }
 
+LOGOS_TEST(import_public_account_passes_the_secret_and_returns_the_ffi_code) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    LOGOS_ASSERT_EQ(module.import_public_account(VALID_ID), static_cast<int64_t>(0));
+    LOGOS_ASSERT(t.cFunctionCalled("wallet_ffi_import_public_account"));
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::lastImportedSecretHex, VALID_ID);
+
+    t.mockCFunction("wallet_ffi_import_public_account").returns(static_cast<int>(FfiOperationError_InvalidKeyValue));
+    LOGOS_ASSERT_EQ(module.import_public_account("zz"), static_cast<int64_t>(FfiOperationError_InvalidKeyValue));
+}
+
 LOGOS_TEST(create_account_private_returns_hex_on_success) {
     auto t = LogosTestContext("logos_execution_zone");
     LEZCoreModule module;
@@ -174,6 +186,60 @@ LOGOS_TEST(get_private_account_keys_returns_json) {
     std::string expected;
     for (int i = 0; i < 32; ++i) expected += "ef";
     LOGOS_ASSERT_EQ(obj["nullifier_public_key"].get<std::string>(), expected);
+}
+
+// ============================================================================
+// Signing
+// ============================================================================
+
+LOGOS_TEST(sign_public_transaction_message_returns_the_witness_entry) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+    const int freedBefore = MockWalletFfiCapture::witnessEntriesFreed;
+    const std::vector<uint8_t> message = {0x00, 0xFF, 0x10};
+
+    const nlohmann::json obj = parseObject(module.sign_public_transaction_message(VALID_ID, message));
+
+    LOGOS_ASSERT(t.cFunctionCalled("wallet_ffi_sign_public_transaction_message"));
+    LOGOS_ASSERT(MockWalletFfiCapture::lastSignedMessage == message);
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::lastSigningAccountId.data[0], static_cast<uint8_t>(0xAA));
+    std::string authData, next = "00";
+    for (int i = 0; i < 96; ++i) authData += "cd";
+    for (int i = 0; i < 32; ++i) next += "ef";
+    LOGOS_ASSERT_TRUE(obj["success"].get<bool>());
+    LOGOS_ASSERT_EQ(obj["auth_data"].get<std::string>(), authData);
+    LOGOS_ASSERT_EQ(obj["next"].get<std::string>(), next);
+    LOGOS_ASSERT_TRUE(obj["error"].get<std::string>().empty());
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::witnessEntriesFreed, freedBefore + 1);
+}
+
+LOGOS_TEST(sign_public_transaction_message_refuses_bad_input_before_the_ffi) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    for (const auto& [account, message] : std::vector<std::pair<std::string, std::vector<uint8_t>>>{
+             {"abcd", {0x00}}, {"zz", {0x00}}, {VALID_ID, {}}}) {
+        const nlohmann::json obj = parseObject(module.sign_public_transaction_message(account, message));
+        LOGOS_ASSERT_FALSE(obj["success"].get<bool>());
+        LOGOS_ASSERT_FALSE(obj["error"].get<std::string>().empty());
+        LOGOS_ASSERT_TRUE(obj["auth_data"].get<std::string>().empty());
+    }
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_sign_public_transaction_message"));
+}
+
+LOGOS_TEST(sign_public_transaction_message_reports_an_ffi_error) {
+    auto t = LogosTestContext("logos_execution_zone");
+    t.mockCFunction("wallet_ffi_sign_public_transaction_message")
+        .returns(static_cast<int>(FfiOperationError_InvalidArgument));
+    LEZCoreModule module;
+    const int freedBefore = MockWalletFfiCapture::witnessEntriesFreed;
+
+    const nlohmann::json obj = parseObject(module.sign_public_transaction_message(VALID_ID, {0x00}));
+
+    LOGOS_ASSERT_FALSE(obj["success"].get<bool>());
+    LOGOS_ASSERT_FALSE(obj["error"].get<std::string>().empty());
+    LOGOS_ASSERT_TRUE(obj["auth_data"].get<std::string>().empty());
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::witnessEntriesFreed, freedBefore);
 }
 
 // ============================================================================
