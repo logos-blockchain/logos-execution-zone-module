@@ -2,6 +2,8 @@
 #include "lez_core_ffi_marshalling.h"
 
 #include <algorithm>
+#include <charconv>
+#include <limits>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -454,6 +456,85 @@ LogosList LEZCoreModule::list_accounts() {
     }
     wallet_ffi_free_account_list(&list);
     return result;
+}
+
+// === Pending messages ===
+
+std::string LEZCoreModule::list_pending_messages() {
+    auto response = [](bool success, nlohmann::json messages, const std::string& error, nlohmann::json ffiError) {
+        return nlohmann::json{
+            {"success", success}, {"messages", std::move(messages)}, {"error", error},
+            {"ffi_error", std::move(ffiError)}
+        }.dump();
+    };
+    if (!walletHandle) {
+        return response(false, nlohmann::json::array(), "wallet is not open", nullptr);
+    }
+    FfiPendingMessageList list{};
+    const auto error = wallet_ffi_list_pending_messages(walletHandle, &list);
+    if (error != FfiOperationError_Success) {
+        return response(false, nlohmann::json::array(), "wallet FFI error " + std::to_string(error),
+                        static_cast<int>(error));
+    }
+    // The list and every message buffer belong to Rust. Release once, including on serialization failure.
+    const std::unique_ptr<FfiPendingMessageList, decltype(&wallet_ffi_free_pending_message_list)>
+        owned(&list, wallet_ffi_free_pending_message_list);
+    if (list.count != 0 && !list.entries) {
+        return response(false, nlohmann::json::array(), "invalid pending message list", nullptr);
+    }
+    auto messages = nlohmann::json::array();
+    for (uintptr_t i = 0; i < list.count; ++i) {
+        const auto& entry = list.entries[i];
+        if ((!entry.message && entry.message_len != 0) ||
+            entry.message_len > std::string{}.max_size() / 2) {
+            return response(false, nlohmann::json::array(), "invalid pending message buffer", nullptr);
+        }
+        messages.push_back({
+            {"position", std::to_string(entry.position)},
+            {"receiving_account", bytes32ToHex(entry.receiving_account)},
+            {"from_account", bytes32ToHex(entry.from_account)},
+            {"from_program", bytes32ToHex(entry.from_program)},
+            {"to_program", bytes32ToHex(entry.to_program)},
+            {"message_hex", entry.message_len == 0 ? std::string{} : bytesToHex(entry.message, entry.message_len)}
+        });
+    }
+    return response(true, std::move(messages), "", nullptr);
+}
+
+std::string LEZCoreModule::receive_pending_message(
+    const std::string& position,
+    const std::string& fee_params_json,
+    const bool dry_run
+) {
+    auto response = [](const FfiTransferResult* result, const std::string& error, nlohmann::json ffiError) {
+        auto json = nlohmann::json::parse(transferResultToJson(result, error));
+        json["ffi_error"] = std::move(ffiError);
+        return json.dump();
+    };
+    if (!walletHandle) {
+        return response(nullptr, "receive_pending_message: wallet is not open", nullptr);
+    }
+    // Never round a commitment-tree position through JSON number or a Qt integer.
+    uint64_t value{};
+    const auto parsed = std::from_chars(position.data(), position.data() + position.size(), value);
+    if (position.empty() || position.size() > 20 || (position.size() > 1 && position[0] == '0') ||
+        parsed.ec != std::errc{} || parsed.ptr != position.data() + position.size()) {
+        return response(nullptr, "receive_pending_message: invalid position (expected uint64 decimal)", nullptr);
+    }
+    const SendOptions options(walletHandle, fee_params_json, dry_run);
+    if (!options.error().empty()) {
+        return response(nullptr, "receive_pending_message: " + options.error(), nullptr);
+    }
+    FfiTransferResult result{};
+    // No retry. The FFI re-resolves the position for the active wallet and may submit a transaction.
+    const auto error = wallet_ffi_receive_pending_message(walletHandle, value, &result);
+    const std::unique_ptr<FfiTransferResult, decltype(&wallet_ffi_free_transfer_result)>
+        owned(&result, wallet_ffi_free_transfer_result);
+    if (error != FfiOperationError_Success) {
+        return response(nullptr, "receive_pending_message: wallet FFI error " + std::to_string(error),
+                        static_cast<int>(error));
+    }
+    return response(&result, "", nullptr);
 }
 
 // === Account Queries ===
