@@ -23,6 +23,7 @@ extern "C" {
 
 namespace MockWalletFfiCapture {
 std::vector<FfiAccountMention> lastMentions;
+uint64_t lastPendingPosition = 0;
 std::vector<std::vector<uint8_t>> lastViewingPublicKeys;
 std::vector<FfiDependency> lastPrograms;
 std::string lastSequencerHome;
@@ -42,6 +43,8 @@ char g_fakeSequencer = 0;
 
 // Backing storage for list_accounts (returned by pointer to the caller).
 FfiAccountListEntry g_accountEntries[8];
+FfiPendingMessage g_pendingEntries[2];
+const uint8_t g_pendingBody[] = {0x00, 0x80, 0xff};
 
 // Fill a transfer result based on the mocked error code for `key`.
 FfiOperationError fillTransferResult(const char* key, FfiTransferResult* out_result) {
@@ -215,6 +218,42 @@ void wallet_ffi_free_account_list(FfiAccountList* list) {
         list->entries = nullptr;
         list->count = 0;
     }
+}
+
+FfiOperationError wallet_ffi_list_pending_messages(WalletHandle*, FfiPendingMessageList* out_list) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_list_pending_messages");
+    const int err = LOGOS_CMOCK_RETURN(int, "wallet_ffi_list_pending_messages");
+    if (out_list && err == 0) {
+        const int count = LOGOS_CMOCK_RETURN(int, "pending_count");
+        *out_list = {};
+        if (count > 0) {
+            g_pendingEntries[0] = {};
+            g_pendingEntries[0].position = UINT64_C(9007199254740993);
+            memset(g_pendingEntries[0].receiving_account.data, 0x11, 32);
+            memset(g_pendingEntries[0].from_account.data, 0x22, 32);
+            memset(g_pendingEntries[0].from_program.data, 0x33, 32);
+            memset(g_pendingEntries[0].to_program.data, 0x44, 32);
+            g_pendingEntries[0].message = LOGOS_CMOCK_RETURN(int, "pending_null_body") ? nullptr : g_pendingBody;
+            g_pendingEntries[0].message_len = sizeof(g_pendingBody);
+            g_pendingEntries[1] = {};
+            g_pendingEntries[1].position = UINT64_MAX;
+            out_list->entries = g_pendingEntries;
+            out_list->count = count > 1 ? 2 : 1;
+            if (LOGOS_CMOCK_RETURN(int, "pending_null_entries")) out_list->entries = nullptr;
+        }
+    }
+    return static_cast<FfiOperationError>(err);
+}
+
+void wallet_ffi_free_pending_message_list(FfiPendingMessageList* list) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_free_pending_message_list");
+    if (list) *list = {};
+}
+
+FfiOperationError wallet_ffi_receive_pending_message(WalletHandle*, uint64_t position, FfiTransferResult* result) {
+    LOGOS_CMOCK_RECORD("wallet_ffi_receive_pending_message");
+    MockWalletFfiCapture::lastPendingPosition = position;
+    return fillTransferResult("wallet_ffi_receive_pending_message", result);
 }
 
 void primitives_ffi_free_private_account_keys(FfiPrivateAccountKeys *keys) {

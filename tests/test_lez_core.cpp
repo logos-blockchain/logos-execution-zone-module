@@ -107,6 +107,133 @@ LOGOS_TEST(list_accounts_empty_on_error) {
 }
 
 // ============================================================================
+// Pending messages
+// ============================================================================
+
+LOGOS_TEST(pending_messages_require_an_open_wallet) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+    LOGOS_ASSERT_FALSE(parseObject(module.list_pending_messages())["success"].get<bool>());
+    LOGOS_ASSERT_FALSE(parseObject(module.receive_pending_message("1", "", false))["success"].get<bool>());
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_list_pending_messages"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_receive_pending_message"));
+}
+
+LOGOS_TEST(pending_messages_return_exact_positions_and_hex_bytes) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+    LOGOS_ASSERT_EQ(module.open("/cfg", "/store", "mock-password", true), static_cast<int64_t>(FfiOperationError_Success));
+    t.mockCFunction("pending_count").returns(2);
+    const auto obj = parseObject(module.list_pending_messages());
+    LOGOS_ASSERT_TRUE(obj["success"].get<bool>());
+    LOGOS_ASSERT_TRUE(obj["ffi_error"].is_null());
+    LOGOS_ASSERT_EQ(static_cast<int>(obj["messages"].size()), 2);
+    const auto& entry = obj["messages"][0];
+    LOGOS_ASSERT_EQ(entry["position"].get<std::string>(), "9007199254740993");
+    LOGOS_ASSERT_EQ(entry["receiving_account"].get<std::string>(), std::string(64, '1'));
+    LOGOS_ASSERT_EQ(entry["from_account"].get<std::string>(), std::string(64, '2'));
+    LOGOS_ASSERT_EQ(entry["from_program"].get<std::string>(), std::string(64, '3'));
+    LOGOS_ASSERT_EQ(entry["to_program"].get<std::string>(), std::string(64, '4'));
+    LOGOS_ASSERT_EQ(entry["message_hex"].get<std::string>(), "0080ff");
+    LOGOS_ASSERT_EQ(obj["messages"][1]["position"].get<std::string>(), "18446744073709551615");
+    LOGOS_ASSERT_EQ(obj["messages"][1]["message_hex"].get<std::string>(), "");
+    LOGOS_ASSERT_TRUE(t.cFunctionCalled("wallet_ffi_free_pending_message_list"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_receive_pending_message"));
+}
+
+LOGOS_TEST(pending_empty_inbox_is_success_not_network_failure) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+    LOGOS_ASSERT_EQ(module.open("/cfg", "/store", "mock-password", true), static_cast<int64_t>(FfiOperationError_Success));
+    const auto obj = parseObject(module.list_pending_messages());
+    LOGOS_ASSERT_TRUE(obj["success"].get<bool>());
+    LOGOS_ASSERT_TRUE(obj["messages"].is_array());
+    LOGOS_ASSERT_TRUE(obj["messages"].empty());
+    LOGOS_ASSERT_TRUE(t.cFunctionCalled("wallet_ffi_free_pending_message_list"));
+}
+
+LOGOS_TEST(pending_network_failure_is_not_an_empty_success) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+    LOGOS_ASSERT_EQ(module.open("/cfg", "/store", "mock-password", true), static_cast<int64_t>(FfiOperationError_Success));
+    t.mockCFunction("wallet_ffi_list_pending_messages").returns(static_cast<int>(FfiOperationError_NetworkError));
+    const auto obj = parseObject(module.list_pending_messages());
+    LOGOS_ASSERT_FALSE(obj["success"].get<bool>());
+    LOGOS_ASSERT_EQ(obj["ffi_error"].get<int>(), static_cast<int>(FfiOperationError_NetworkError));
+    LOGOS_ASSERT_TRUE(obj["messages"].empty());
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_free_pending_message_list"));
+}
+
+LOGOS_TEST(pending_malformed_body_fails_closed_and_frees_list) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+    LOGOS_ASSERT_EQ(module.open("/cfg", "/store", "mock-password", true), static_cast<int64_t>(FfiOperationError_Success));
+    t.mockCFunction("pending_count").returns(1);
+    t.mockCFunction("pending_null_body").returns(1);
+    const auto obj = parseObject(module.list_pending_messages());
+    LOGOS_ASSERT_FALSE(obj["success"].get<bool>());
+    LOGOS_ASSERT_TRUE(obj["messages"].empty());
+    LOGOS_ASSERT_TRUE(t.cFunctionCalled("wallet_ffi_free_pending_message_list"));
+}
+
+LOGOS_TEST(pending_receive_preserves_uint64_position_and_transfer_result) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+    LOGOS_ASSERT_EQ(module.open("/cfg", "/store", "mock-password", true), static_cast<int64_t>(FfiOperationError_Success));
+    const auto obj = parseObject(module.receive_pending_message("18446744073709551615", "", false));
+    LOGOS_ASSERT_TRUE(obj["success"].get<bool>());
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::lastPendingPosition, UINT64_MAX);
+    LOGOS_ASSERT_EQ(obj["tx_hash"].get<std::string>(), "0xmocktxhash");
+    LOGOS_ASSERT_TRUE(t.cFunctionCalled("wallet_ffi_free_transfer_result"));
+}
+
+LOGOS_TEST(pending_receive_rejects_invalid_positions_without_ffi_call) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+    LOGOS_ASSERT_EQ(module.open("/cfg", "/store", "mock-password", true), static_cast<int64_t>(FfiOperationError_Success));
+    for (const char* value : {"", "01", "-1", "+1", " 1", "1 ", "1.2", "0x42", "18446744073709551616"}) {
+        LOGOS_ASSERT_FALSE(parseObject(module.receive_pending_message(value, "", false))["success"].get<bool>());
+    }
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_receive_pending_message"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_set_fee_params"));
+}
+
+LOGOS_TEST(pending_receive_not_found_preserves_ffi_error) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+    LOGOS_ASSERT_EQ(module.open("/cfg", "/store", "mock-password", true), static_cast<int64_t>(FfiOperationError_Success));
+    t.mockCFunction("wallet_ffi_receive_pending_message").returns(static_cast<int>(FfiOperationError_MessageNotFound));
+    const auto obj = parseObject(module.receive_pending_message("0", "", false));
+    LOGOS_ASSERT_FALSE(obj["success"].get<bool>());
+    LOGOS_ASSERT_EQ(obj["ffi_error"].get<int>(), static_cast<int>(FfiOperationError_MessageNotFound));
+    LOGOS_ASSERT_EQ(obj["tx_hash"].get<std::string>(), "");
+    LOGOS_ASSERT_TRUE(t.cFunctionCalled("wallet_ffi_free_transfer_result"));
+}
+
+LOGOS_TEST(pending_receive_dry_run_and_fee_settings_are_scoped) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+    LOGOS_ASSERT_EQ(module.open("/cfg", "/store", "mock-password", true), static_cast<int64_t>(FfiOperationError_Success));
+    const auto obj = parseObject(module.receive_pending_message("1", R"({"gas_limit": "500"})", true));
+    LOGOS_ASSERT_TRUE(obj["is_dry_run"].get<bool>());
+    LOGOS_ASSERT_EQ(obj["tx_hash"].get<std::string>(), "");
+    LOGOS_ASSERT_TRUE(MockWalletFfiCapture::feeSettingsAtLastSend.dry_run);
+    LOGOS_ASSERT_TRUE(MockWalletFfiCapture::feeSettingsAtLastSend.has_fee_params);
+    LOGOS_ASSERT_FALSE(MockWalletFfiCapture::feeSettings.dry_run);
+    LOGOS_ASSERT_FALSE(MockWalletFfiCapture::feeSettings.has_fee_params);
+}
+
+LOGOS_TEST(pending_receive_failed_dry_run_setup_never_receives) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+    LOGOS_ASSERT_EQ(module.open("/cfg", "/store", "mock-password", true), static_cast<int64_t>(FfiOperationError_Success));
+    t.mockCFunction("wallet_ffi_set_dry_run").returns(static_cast<int>(FfiOperationError_InternalError));
+    const auto obj = parseObject(module.receive_pending_message("1", "", true));
+    LOGOS_ASSERT_FALSE(obj["success"].get<bool>());
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_receive_pending_message"));
+}
+
+// ============================================================================
 // Account queries
 // ============================================================================
 

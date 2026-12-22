@@ -24,6 +24,7 @@ extern std::vector<FfiAccountMention> lastMentions;
 // Each last mention's viewing public key bytes, copied while the call's pointers were valid.
 extern std::vector<std::vector<uint8_t>> lastViewingPublicKeys;
 extern FfiBytes32 lastSelfAccountId;
+extern uint64_t lastPendingPosition;
 extern std::vector<FfiDependency> lastPrograms;
 
 // Last sequencer setup/start's home and JSON args, copied while the call's pointers were valid;

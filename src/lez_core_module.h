@@ -64,6 +64,15 @@ public:
     std::string create_account_private();
     LogosList list_accounts();
 
+    // === Pending messages ===
+    // JSON {success, messages, error, ffi_error}; positions are lossless decimal strings, IDs and message bytes are hex.
+    // Wallet-owned message data is sensitive; callers must not log it or grant untrusted apps access.
+    std::string list_pending_messages();
+    // Execute the selected published message, or simulate with dry_run. May discover and persist an owned account locally even in dry run.
+    // Like other private sends, the upstream wallet can also sweep eligible pending credits; submission is not confirmation.
+    // Fee parameters and result envelope follow other transfers. Position must be a canonical uint64 decimal string.
+    std::string receive_pending_message(const std::string& position, const std::string& fee_params_json, bool dry_run);
+
     // === Account Queries ===
     std::string get_balance(const std::string& account_id_hex, bool is_public);
     std::string get_account_public(const std::string& account_id_hex);
