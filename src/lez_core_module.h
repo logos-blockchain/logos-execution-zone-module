@@ -72,6 +72,12 @@ public:
     std::string get_private_account_keys(const std::string& account_id_hex);
 
     // === Account Encoding ===
+    std::string encode_receive_code(const std::string& network, const std::string& initial_key_hex);
+    std::string decode_receive_code(const std::string& expected_network, const std::string& code);
+    // Experimental private receive code. Caller supplies a trusted current post-genesis ZoneId and a verified regular account's public keys. No wallet/RPC access.
+    std::string encode_private_receive_code(const std::string& zone_id_hex, const std::string& account_id_hex, const std::string& nullifier_public_key_hex, const std::string& viewing_public_key_hex);
+    std::string decode_private_receive_code(const std::string& expected_zone_id_hex, const std::string& code);
+
     std::string account_id_to_base58(const std::string& account_id_hex);
     std::string account_id_from_base58(const std::string& base58_str);
 

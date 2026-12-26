@@ -7,6 +7,8 @@
 
 #include <logos_test.h>
 #include "lez_core_module.h"
+#include "private_receive_code_fixture.h"
+#include <nlohmann/json.hpp>
 
 #include <string>
 
@@ -30,4 +32,27 @@ LOGOS_TEST(integration_account_id_from_base58_rejects_garbage) {
 
     // Clearly invalid base58 input should not decode to a valid id.
     LOGOS_ASSERT_TRUE(module.account_id_from_base58("!!!not-base58!!!").empty());
+}
+
+LOGOS_TEST(integration_private_receive_code_matches_signed_native_vector) {
+    using namespace PrivateReceiveFixture;
+    LEZCoreModule module;
+    const auto z = hex(zone, sizeof(zone));
+    const auto a = hex(account, sizeof(account));
+    const auto n = hex(npk, sizeof(npk));
+    const auto v = hex(vpk, sizeof(vpk));
+    LOGOS_ASSERT_EQ(module.encode_private_receive_code(z, a, n, v), std::string(code));
+    const auto decoded = nlohmann::json::parse(module.decode_private_receive_code(z, code));
+    LOGOS_ASSERT_EQ(decoded["account_id_hex"].get<std::string>(), a);
+    LOGOS_ASSERT_EQ(decoded["zone_id_hex"].get<std::string>(), z);
+    LOGOS_ASSERT_EQ(decoded["nullifier_public_key"].get<std::string>(), n);
+    LOGOS_ASSERT_EQ(decoded["viewing_public_key"].get<std::string>(), v);
+    LOGOS_ASSERT_EQ(decoded["recipient_fingerprint_hex"].get<std::string>(), hex(fingerprint,sizeof(fingerprint)));
+    LOGOS_ASSERT_TRUE(module.encode_private_receive_code(z, std::string(64,'0'), n, v).empty());
+    LOGOS_ASSERT_TRUE(module.encode_private_receive_code(z, a, n, std::string(2368,'f')).empty());
+    LOGOS_ASSERT_TRUE(module.decode_private_receive_code(std::string(64,'3'), code).empty());
+    const auto public_code = "tlez1qqqqwpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpcvh65hm";
+    LOGOS_ASSERT_FALSE(module.decode_receive_code("testnet", public_code).empty());
+    LOGOS_ASSERT_TRUE(module.decode_receive_code("testnet", code).empty());
+    LOGOS_ASSERT_TRUE(module.decode_private_receive_code(z, public_code).empty());
 }

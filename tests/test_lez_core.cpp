@@ -4,6 +4,7 @@
 #include <logos_test.h>
 #include "lez_core_module.h"
 #include "mocks/mock_core_ffi_capture.h"
+#include "private_receive_code_fixture.h"
 
 #include <algorithm>
 #include <unistd.h>
@@ -1026,4 +1027,161 @@ LOGOS_TEST(get_sequencer_addr_returns_string) {
     LEZCoreModule module;
 
     LOGOS_ASSERT_EQ(module.get_sequencer_addr(), std::string("10.0.0.1:9000"));
+}
+
+LOGOS_TEST(receive_code_encode_returns_canonical_code) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    std::string commitment;
+    for (int i = 0; i < 32; ++i) commitment += "07";
+
+    const auto result = module.encode_receive_code(
+        "testnet", "00" + commitment);
+
+    LOGOS_ASSERT_EQ(result, std::string(
+        "tlez1qqqqwpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpcvh65hm"));
+
+    LOGOS_ASSERT(t.cFunctionCalled("wallet_ffi_encode_receive_code"));
+    LOGOS_ASSERT(t.cFunctionCalled("primitives_ffi_free_cstring"));
+}
+
+LOGOS_TEST(receive_code_decode_returns_identity) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    const auto result = parseObject(module.decode_receive_code(
+        "testnet",
+        "tlez1qqqqwpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpcvh65hm"));
+
+    std::string commitment;
+    for (int i = 0; i < 32; ++i) commitment += "07";
+
+    LOGOS_ASSERT_EQ(result["network"].get<std::string>(),
+        std::string("testnet"));
+
+    LOGOS_ASSERT_EQ(result["initial_key_hex"].get<std::string>(),
+        "00" + commitment);
+
+    LOGOS_ASSERT_EQ(result["account_id_hex"].get<std::string>(),
+        std::string("05632aee65b44d0049d2bdef740a5528d4174a379147586752b5a3943a7bf809"));
+
+    LOGOS_ASSERT(t.cFunctionCalled("wallet_ffi_decode_receive_code"));
+}
+
+LOGOS_TEST(receive_code_rejects_invalid_inputs_before_ffi) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    LOGOS_ASSERT_TRUE(module.encode_receive_code(
+        "local", std::string(64, '7')).empty());
+
+    LOGOS_ASSERT_TRUE(module.encode_receive_code(
+        "testnet", "invalid").empty());
+
+    LOGOS_ASSERT_TRUE(module.encode_receive_code(
+        "testnet", std::string(64, '7')).empty());
+
+    LOGOS_ASSERT_TRUE(module.encode_receive_code(
+        "testnet", "01" + std::string(64, '7')).empty());
+
+    LOGOS_ASSERT_TRUE(module.encode_receive_code(
+        "testnet", "00" + std::string(64, 'A')).empty());
+
+    LOGOS_ASSERT_TRUE(module.decode_receive_code(
+        "unknown", "example").empty());
+
+    LOGOS_ASSERT_TRUE(module.decode_receive_code(
+        "testnet", "").empty());
+
+    LOGOS_ASSERT_TRUE(module.decode_receive_code(
+        "testnet", std::string(91, 'a')).empty());
+
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_encode_receive_code"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_decode_receive_code"));
+}
+
+LOGOS_TEST(receive_code_rejects_wrong_network) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    LOGOS_ASSERT_TRUE(module.decode_receive_code(
+        "mainnet",
+        "tlez1qqqqwpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpcvh65hm"
+    ).empty());
+
+    LOGOS_ASSERT(t.cFunctionCalled("wallet_ffi_decode_receive_code"));
+}
+
+LOGOS_TEST(private_receive_code_encode_matches_signed_native_vector) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+    using namespace PrivateReceiveFixture;
+    LOGOS_ASSERT_EQ(module.encode_private_receive_code(
+        hex(zone, sizeof(zone)), hex(account, sizeof(account)), hex(npk, sizeof(npk)),
+        hex(vpk, sizeof(vpk))), std::string(code));
+    LOGOS_ASSERT(t.cFunctionCalled("wallet_ffi_encode_private_receive_code"));
+    LOGOS_ASSERT(t.cFunctionCalled("primitives_ffi_free_cstring"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_encode_receive_code"));
+}
+
+LOGOS_TEST(private_receive_code_decode_returns_derived_data) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+    using namespace PrivateReceiveFixture;
+    const auto result = parseObject(module.decode_private_receive_code(hex(zone, sizeof(zone)), code));
+    LOGOS_ASSERT_EQ(result["format_version"].get<int>(), 1);
+    LOGOS_ASSERT_EQ(result["key_suite"].get<std::string>(), std::string("regular-ml-kem-768"));
+    LOGOS_ASSERT_EQ(result["zone_id_hex"].get<std::string>(), hex(zone, sizeof(zone)));
+    LOGOS_ASSERT_EQ(result["account_id_hex"].get<std::string>(), hex(account, sizeof(account)));
+    LOGOS_ASSERT_EQ(result["nullifier_public_key"].get<std::string>(), hex(npk, sizeof(npk)));
+    LOGOS_ASSERT_EQ(result["viewing_public_key"].get<std::string>(), hex(vpk, sizeof(vpk)));
+    LOGOS_ASSERT_EQ(result["recipient_fingerprint_hex"].get<std::string>(), hex(fingerprint, sizeof(fingerprint)));
+    LOGOS_ASSERT(t.cFunctionCalled("wallet_ffi_decode_private_receive_code"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_decode_receive_code"));
+}
+
+LOGOS_TEST(private_receive_code_rejects_unbounded_or_noncanonical_inputs_before_native) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+    using namespace PrivateReceiveFixture;
+    const auto z = hex(zone, sizeof(zone));
+    const auto a = hex(account, sizeof(account));
+    const auto n = hex(npk, sizeof(npk));
+    const auto v = hex(vpk, sizeof(vpk));
+    LOGOS_ASSERT_TRUE(module.encode_private_receive_code("bad", a, n, v).empty());
+    LOGOS_ASSERT_TRUE(module.encode_private_receive_code(z, std::string(64,'A'), n, v).empty());
+    LOGOS_ASSERT_TRUE(module.encode_private_receive_code(z, a, n + " ", v).empty());
+    LOGOS_ASSERT_TRUE(module.encode_private_receive_code(z, a, n, std::string(100000,'f')).empty());
+    LOGOS_ASSERT_TRUE(module.encode_private_receive_code(z, a, n, v.substr(2)).empty());
+    LOGOS_ASSERT_TRUE(module.decode_private_receive_code("", code).empty());
+    LOGOS_ASSERT_TRUE(module.decode_private_receive_code(z, std::string(code) + "=").empty());
+    LOGOS_ASSERT_TRUE(module.decode_private_receive_code(z, std::string(100000,'A')).empty());
+    std::string modified(code); modified[5] = '/';
+    LOGOS_ASSERT_TRUE(module.decode_private_receive_code(z, modified).empty());
+    LOGOS_ASSERT_TRUE(module.decode_private_receive_code(z, "tlez1qqqqwpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpcvh65hm").empty());
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_encode_private_receive_code"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_decode_private_receive_code"));
+}
+
+LOGOS_TEST(private_receive_code_native_errors_fail_closed) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+    using namespace PrivateReceiveFixture;
+    const auto z = hex(zone, sizeof(zone));
+    LOGOS_ASSERT_TRUE(module.decode_private_receive_code(std::string(64,'3'), code).empty());
+    LOGOS_ASSERT(t.cFunctionCalled("wallet_ffi_decode_private_receive_code"));
+    t.mockCFunction("wallet_ffi_encode_private_receive_code").returns(static_cast<int>(FfiOperationError_InvalidKeyValue));
+    LOGOS_ASSERT_TRUE(module.encode_private_receive_code(z, hex(account,sizeof(account)),
+        hex(npk,sizeof(npk)), hex(vpk,sizeof(vpk))).empty());
+    t.mockCFunction("wallet_ffi_decode_private_receive_code").returns(static_cast<int>(FfiOperationError_InvalidArgument));
+    LOGOS_ASSERT_TRUE(module.decode_private_receive_code(z, code).empty());
+}
+
+LOGOS_TEST(private_receive_code_rejects_inconsistent_returned_native_zone) {
+    auto t = LogosTestContext("logos_execution_zone");
+    t.mockCFunction("private_receive_code_inconsistent_zone").returns(1);
+    LEZCoreModule module;
+    using namespace PrivateReceiveFixture;
+    LOGOS_ASSERT_TRUE(module.decode_private_receive_code(hex(zone,sizeof(zone)), code).empty());
 }
