@@ -539,6 +539,21 @@ bool receiveCodeNetwork(const std::string& network, uint8_t& value)
     return false;
 }
 
+bool canonicalReceiveHex(const std::string& hex, std::size_t bytes)
+{
+    return hex.size() == bytes * 2 &&
+        hex.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+bool privateReceiveCodeText(const std::string& code)
+{
+    // Keep this bound synchronized with the experimental native v1 ABI.
+    return code.size() == 1693 && code.compare(0, 5, "lezp:") == 0 &&
+        code.find_first_not_of(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", 5)
+            == std::string::npos;
+}
+
 } // namespace
 
 std::string LEZCoreModule::encode_receive_code(
@@ -597,6 +612,67 @@ std::string LEZCoreModule::decode_receive_code(
         {"network", expected_network},
         {"initial_key_hex", std::string("00") + marshalling::bytes32ToHex(key.key_commitment)},
         {"account_id_hex", marshalling::bytes32ToHex(account)}
+    });
+}
+
+std::string LEZCoreModule::encode_private_receive_code(
+    const std::string& zone_id_hex,
+    const std::string& account_id_hex,
+    const std::string& nullifier_public_key_hex,
+    const std::string& viewing_public_key_hex)
+{
+    FfiBytes32 zone{}, account{}, npk{};
+    std::vector<uint8_t> vpk;
+    if (!canonicalReceiveHex(zone_id_hex, 32) ||
+        !canonicalReceiveHex(account_id_hex, 32) ||
+        !canonicalReceiveHex(nullifier_public_key_hex, 32) ||
+        !canonicalReceiveHex(viewing_public_key_hex, 1184) ||
+        !hexToBytes32(zone_id_hex, &zone) ||
+        !hexToBytes32(account_id_hex, &account) ||
+        !hexToBytes32(nullifier_public_key_hex, &npk) ||
+        !hexToBytes(viewing_public_key_hex, vpk, 1184))
+        return {};
+
+    char* raw = nullptr;
+    const auto error = wallet_ffi_encode_private_receive_code(
+        &zone, &account, &npk, vpk.data(), vpk.size(), &raw);
+
+    const std::unique_ptr<char, decltype(&primitives_ffi_free_cstring)>
+        encoded(raw, &primitives_ffi_free_cstring);
+    if (error != FfiOperationError_Success || !encoded)
+        return {};
+
+    const std::string code(encoded.get());
+    return privateReceiveCodeText(code) ? code : std::string{};
+}
+
+std::string LEZCoreModule::decode_private_receive_code(
+    const std::string& expected_zone_id_hex,
+    const std::string& code)
+{
+    FfiBytes32 zone{};
+    if (!canonicalReceiveHex(expected_zone_id_hex, 32) ||
+        !hexToBytes32(expected_zone_id_hex, &zone) ||
+        !privateReceiveCodeText(code))
+        return {};
+
+    FfiPrivateReceiveCode decoded{};
+    const auto error = wallet_ffi_decode_private_receive_code(
+        &zone, reinterpret_cast<const uint8_t*>(code.data()), code.size(), &decoded);
+    if (error != FfiOperationError_Success ||
+        std::memcmp(zone.data, decoded.zone.data, sizeof(zone.data)) != 0)
+        return {};
+
+    // These public receive keys are privacy-sensitive metadata. Return them
+    // for an explicitly requested inspection; do not log the code or keys.
+    return marshalling::jsonToCompactString({
+        {"format_version", 1},
+        {"key_suite", "regular-ml-kem-768"},
+        {"zone_id_hex", marshalling::bytes32ToHex(decoded.zone)},
+        {"account_id_hex", marshalling::bytes32ToHex(decoded.account_id)},
+        {JsonKeys::NullifierPublicKey, marshalling::bytes32ToHex(decoded.nullifier_public_key)},
+        {JsonKeys::ViewingPublicKey, marshalling::bytesToHex(decoded.viewing_public_key, sizeof(decoded.viewing_public_key))},
+        {"recipient_fingerprint_hex", marshalling::bytesToHex(decoded.fingerprint, sizeof(decoded.fingerprint))}
     });
 }
 

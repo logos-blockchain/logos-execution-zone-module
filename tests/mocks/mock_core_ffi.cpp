@@ -15,6 +15,7 @@ extern "C" {
 }
 
 #include "mock_core_ffi_capture.h"
+#include "../private_receive_code_fixture.h"
 
 #include <chrono>
 #include <thread>
@@ -426,6 +427,51 @@ FfiOperationError wallet_ffi_decode_receive_code(
     memset(key->key_commitment.data, 7, 32);
     memcpy(account->data, expected, 32);
 
+    return FfiOperationError_Success;
+}
+
+FfiOperationError wallet_ffi_encode_private_receive_code(
+    const FfiBytes32* zone, const FfiBytes32* account, const FfiBytes32* npk,
+    const uint8_t* vpk, uintptr_t vpk_len, char** out)
+{
+    LOGOS_CMOCK_RECORD("wallet_ffi_encode_private_receive_code");
+    if (!out) return FfiOperationError_NullPointer;
+    *out = nullptr;
+    const int err = LOGOS_CMOCK_RETURN(int, "wallet_ffi_encode_private_receive_code");
+    if (err) return static_cast<FfiOperationError>(err);
+    using namespace PrivateReceiveFixture;
+    if (!zone || !account || !npk || !vpk || vpk_len != sizeof(PrivateReceiveFixture::vpk) ||
+        memcmp(zone->data, PrivateReceiveFixture::zone, 32) != 0 ||
+        memcmp(account->data, PrivateReceiveFixture::account, 32) != 0 ||
+        memcmp(npk->data, PrivateReceiveFixture::npk, 32) != 0 ||
+        memcmp(vpk, PrivateReceiveFixture::vpk, vpk_len) != 0)
+        return FfiOperationError_InvalidArgument;
+    *out = static_cast<char*>(malloc(sizeof(code)));
+    if (!*out) return FfiOperationError_InternalError;
+    memcpy(*out, code, sizeof(code));
+    return FfiOperationError_Success;
+}
+
+FfiOperationError wallet_ffi_decode_private_receive_code(
+    const FfiBytes32* expected_zone, const uint8_t* code, uintptr_t len,
+    FfiPrivateReceiveCode* out)
+{
+    LOGOS_CMOCK_RECORD("wallet_ffi_decode_private_receive_code");
+    const int err = LOGOS_CMOCK_RETURN(int, "wallet_ffi_decode_private_receive_code");
+    if (err) return static_cast<FfiOperationError>(err);
+    using namespace PrivateReceiveFixture;
+    if (!expected_zone || !code || !out ||
+        memcmp(expected_zone->data, zone, 32) != 0 ||
+        len != sizeof(PrivateReceiveFixture::code) - 1 ||
+        memcmp(code, PrivateReceiveFixture::code, len) != 0)
+        return FfiOperationError_InvalidArgument;
+    memcpy(out->zone.data, zone, 32);
+    if (LOGOS_CMOCK_RETURN(int, "private_receive_code_inconsistent_zone"))
+        out->zone.data[0] ^= 1;
+    memcpy(out->account_id.data, account, 32);
+    memcpy(out->nullifier_public_key.data, npk, 32);
+    memcpy(out->viewing_public_key, vpk, sizeof(vpk));
+    memcpy(out->fingerprint, fingerprint, sizeof(fingerprint));
     return FfiOperationError_Success;
 }
 

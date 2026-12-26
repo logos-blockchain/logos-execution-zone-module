@@ -2343,6 +2343,28 @@ enum FfiOperationError wallet_ffi_decode_receive_code(
     struct FfiSigningKeyState *out_initial_key,
     struct FfiBytes32 *out_account_id);
 
+typedef struct FfiPrivateReceiveCode {
+  struct FfiBytes32 zone;
+  struct FfiBytes32 account_id;
+  struct FfiBytes32 nullifier_public_key;
+  uint8_t viewing_public_key[1184];
+  uint8_t fingerprint[16];
+} FfiPrivateReceiveCode;
+
+enum FfiOperationError wallet_ffi_encode_private_receive_code(
+    const struct FfiBytes32 *zone,
+    const struct FfiBytes32 *account_id,
+    const struct FfiBytes32 *nullifier_public_key,
+    const uint8_t *viewing_public_key,
+    uintptr_t viewing_public_key_len,
+    char **out_code);
+
+enum FfiOperationError wallet_ffi_decode_private_receive_code(
+    const struct FfiBytes32 *expected_zone,
+    const uint8_t *code,
+    uintptr_t len,
+    struct FfiPrivateReceiveCode *out);
+
 enum FfiOperationError wallet_ffi_get_public_account_initial_key(struct WalletHandle *handle,
                                                                  const struct FfiBytes32 *account_id,
                                                                  struct FfiSigningKeyState *out_initial_key);
